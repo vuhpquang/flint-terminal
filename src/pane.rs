@@ -47,7 +47,7 @@ impl EventListener for Listener {
 }
 
 /// Settings that apply when a pane starts.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct PaneOpts {
     pub scrollback: usize,
     pub cursor: CursorShape,

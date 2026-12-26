@@ -1,7 +1,7 @@
 //! The window: tabs, panes, sidebar, settings, updates and usage data.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,11 @@ pub struct FlintApp {
     tab_menu: Option<(usize, Pos2)>,
     /// Right-click menu of a terminal pane: the pane and where it opened.
     pane_menu: Option<(PaneId, Pos2)>,
+    /// Panes of a restored session whose shell has not started yet: their folder (None: home).
+    /// A tab's shells start the first time the tab is shown.
+    pending: HashMap<PaneId, Option<PathBuf>>,
+    /// A shell already started in the home folder, ready for the next tab (Cmd+T). Its options.
+    warm: Option<(Pane, PaneOpts)>,
     /// Last session written to disk, so it is only rewritten when it changes.
     last_session_json: String,
     last_session_check: Instant,
@@ -146,6 +151,7 @@ pub struct FlintApp {
     font_picker: bool,
     started_at: Instant,
     test_cleared: bool,
+    test_newtab: bool,
     rename_buf: String,
     rename_focus: bool,
     last_title: String,
@@ -204,6 +210,8 @@ impl FlintApp {
             settings_page: SettingsPage::General,
             tab_menu: None,
             pane_menu: None,
+            pending: HashMap::new(),
+            warm: None,
             last_session_json: String::new(),
             last_session_check: Instant::now(),
             mouse_button: None,
@@ -220,6 +228,7 @@ impl FlintApp {
             font_picker: false,
             started_at: Instant::now(),
             test_cleared: false,
+            test_newtab: false,
             rename_buf: String::new(),
             rename_focus: false,
             last_title: String::new(),
@@ -262,22 +271,80 @@ impl FlintApp {
         }
     }
 
+    /// Start a pane in `cwd` (home when None). A shell already started in the home folder is
+    /// used when there is one; that makes a new tab in home appear with its prompt at once.
     fn spawn_pane(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
+        let home = home_dir();
+        let cwd = cwd.unwrap_or_else(|| home.clone());
+        if cwd == home {
+            if let Some((pane, warm_opts)) = self.warm.take() {
+                if warm_opts == self.pane_opts() {
+                    let id = pane.id;
+                    self.panes.insert(id, pane);
+                    return Some(id);
+                }
+            }
+        }
         let id = self.fresh_id();
+        if self.start_pane(ctx, id, &cwd) {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Start the shell of pane `id` in `cwd`. Returns false when no shell could start.
+    fn start_pane(&mut self, ctx: &egui::Context, id: PaneId, cwd: &Path) -> bool {
         let opts = self.pane_opts();
         let started = Instant::now();
-        let spawned = Pane::spawn(id, cwd.as_deref(), &opts, 80, 24, self.term_tx.clone(), ctx.clone());
+        let spawned = Pane::spawn(id, Some(cwd), &opts, 80, 24, self.term_tx.clone(), ctx.clone());
         crate::profile::duration("pane_spawn", started.elapsed());
         match spawned {
             Ok(pane) => {
                 self.panes.insert(id, pane);
-                Some(id)
+                true
             }
             Err(e) => {
                 eprintln!("flint: could not start a shell: {e}");
-                None
+                false
             }
         }
+    }
+
+    /// Keep one shell started in the home folder, so the next tab opens without waiting for it.
+    /// It starts a second after launch, so the first window is not delayed.
+    fn refill_warm(&mut self, ctx: &egui::Context) {
+        if self.warm.is_some() || self.started_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let id = self.fresh_id();
+        let home = home_dir();
+        let opts = self.pane_opts();
+        if let Ok(pane) = Pane::spawn(id, Some(&home), &opts, 80, 24, self.term_tx.clone(), ctx.clone()) {
+            pane.visible.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.warm = Some((pane, opts));
+        }
+    }
+
+    /// Start the shells of the active tab's panes that were restored but not started yet.
+    fn start_pending(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let mut ids = Vec::new();
+        tab.layout.panes(&mut ids);
+        for id in ids {
+            if let Some(dir) = self.pending.remove(&id) {
+                let dir = dir.unwrap_or_else(home_dir);
+                self.start_pane(ctx, id, &dir);
+            }
+        }
+    }
+
+    /// The folder of a pane, started or not.
+    fn cwd_for(&self, id: PaneId) -> Option<PathBuf> {
+        self.panes
+            .get(&id)
+            .and_then(|p| p.cwd.clone())
+            .or_else(|| self.pending.get(&id).cloned().flatten())
     }
 
     /// The folder of the focused pane, read now (not at the last probe), so a new tab opens where
@@ -288,11 +355,11 @@ impl FlintApp {
         cwd_of(shell_of(pane.pid)).or_else(|| pane.cwd.clone())
     }
 
-    /// Recreate the tabs and panes of a saved session.
+    /// Recreate the tabs of a saved session. Their shells start when each tab is first shown.
     fn restore(&mut self, ctx: &egui::Context, session: Session) {
         for tab in session.tabs {
             let mut leaves = Vec::new();
-            let Some(layout) = self.build_layout(ctx, &tab.layout, &mut leaves) else { continue };
+            let layout = self.declare_layout(&tab.layout, &mut leaves);
             let Some(focused) = leaves.get(tab.focused).or(leaves.first()).copied() else { continue };
             self.tabs.push(Tab { custom_title: tab.title, layout, focused, attention: false });
         }
@@ -303,18 +370,20 @@ impl FlintApp {
         }
     }
 
-    fn build_layout(&mut self, ctx: &egui::Context, node: &Node, leaves: &mut Vec<PaneId>) -> Option<Layout> {
+    /// Give each pane of a saved layout an id and remember its folder; no shell is started yet.
+    fn declare_layout(&mut self, node: &Node, leaves: &mut Vec<PaneId>) -> Layout {
         match node {
             Node::Pane { cwd } => {
                 let dir = cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
-                let id = self.spawn_pane(ctx, dir)?;
+                let id = self.fresh_id();
+                self.pending.insert(id, dir);
                 leaves.push(id);
-                Some(Layout::Leaf(id))
+                Layout::Leaf(id)
             }
             Node::Split { vertical, a, b } => {
-                let a = self.build_layout(ctx, a, leaves)?;
-                let b = self.build_layout(ctx, b, leaves)?;
-                Some(Layout::Split { vertical: *vertical, a: Box::new(a), b: Box::new(b) })
+                let a = self.declare_layout(a, leaves);
+                let b = self.declare_layout(b, leaves);
+                Layout::Split { vertical: *vertical, a: Box::new(a), b: Box::new(b) }
             }
         }
     }
@@ -340,7 +409,7 @@ impl FlintApp {
     fn node_of(&self, layout: &Layout) -> Node {
         match layout {
             Layout::Leaf(id) => Node::Pane {
-                cwd: self.panes.get(id).and_then(|p| p.cwd.as_ref()).map(|c| c.to_string_lossy().into_owned()),
+                cwd: self.cwd_for(*id).map(|c| c.to_string_lossy().into_owned()),
             },
             Layout::Split { vertical, a, b } => Node::Split {
                 vertical: *vertical,
@@ -443,7 +512,9 @@ impl FlintApp {
             }
         }
         let cmd = std::env::var("FLINT_BENCH_CMD").unwrap_or_else(|_| DEFAULT_BENCH_CMD.to_string());
-        for pane in self.panes.values() {
+        // FLINT_BENCH_ACTIVE=k: only k panes run the command; the rest stay idle at a prompt.
+        let active = std::env::var("FLINT_BENCH_ACTIVE").ok().and_then(|v| v.parse::<usize>().ok());
+        for pane in self.panes.values().take(active.unwrap_or(usize::MAX)) {
             pane.write(format!("{cmd}\r").as_bytes());
         }
     }
@@ -460,7 +531,9 @@ impl FlintApp {
 
     fn new_tab(&mut self, ctx: &egui::Context) {
         let cwd = self.focused_cwd();
+        let started = Instant::now();
         self.new_tab_in(ctx, cwd);
+        crate::profile::duration("new_tab", started.elapsed());
         self.feature("new_tab");
     }
 
@@ -485,6 +558,7 @@ impl FlintApp {
         let target = tab.focused;
         let layout = self.tabs[self.active].layout.clone();
         self.panes.remove(&target);
+        self.pending.remove(&target);
         match layout.remove(target) {
             Some(rest) => {
                 let mut ids = Vec::new();
@@ -508,6 +582,7 @@ impl FlintApp {
         tab.layout.panes(&mut ids);
         for id in ids {
             self.panes.remove(&id);
+            self.pending.remove(&id);
         }
         if self.tabs.is_empty() {
             self.quit_prompt = false;
@@ -634,7 +709,7 @@ impl FlintApp {
         let title = tab
             .custom_title
             .clone()
-            .or_else(|| pane.and_then(|p| p.cwd.as_deref().map(short_name)))
+            .or_else(|| self.cwd_for(tab.focused).as_deref().map(short_name))
             .or_else(|| pane.and_then(|p| p.title.clone()))
             .unwrap_or_else(|| "shell".into());
         let mut parts = Vec::new();
@@ -1929,10 +2004,19 @@ impl eframe::App for FlintApp {
         let cell = render::cell_size(ctx, &font);
 
         self.sync_visibility();
+        self.start_pending(ctx);
+        self.refill_warm(ctx);
         self.drain_terminal_events(ctx);
         self.poll_probes(ctx);
         self.poll_updates(ctx);
         self.handle_shortcuts(ctx);
+        // Testing aid: FLINT_TEST_NEWTAB=secs opens one tab after that many seconds.
+        if let Some(secs) = std::env::var("FLINT_TEST_NEWTAB").ok().and_then(|v| v.parse::<f64>().ok()) {
+            if self.started_at.elapsed().as_secs_f64() > secs && !self.test_newtab {
+                self.test_newtab = true;
+                self.new_tab(ctx);
+            }
+        }
         // Testing aid: FLINT_TEST_CLEAR=secs presses Cmd+K once after that many seconds.
         if let Some(secs) = std::env::var("FLINT_TEST_CLEAR").ok().and_then(|v| v.parse::<f64>().ok()) {
             if self.started_at.elapsed().as_secs_f64() > secs && !self.test_cleared {
@@ -2159,4 +2243,9 @@ fn take_quit_key_from_menu() -> bool {
     }
     found
     }
+}
+
+/// The home folder, the default folder of a new tab.
+fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }

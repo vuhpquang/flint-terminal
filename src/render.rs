@@ -82,6 +82,8 @@ fn powerline_shape(c: char, w: f32, h: f32) -> Option<Vec<Pos2>> {
 pub struct PaintCache {
     key: Option<Key>,
     rows: Vec<RowPaint>,
+    /// Hash of each row's cells as it was last laid out; an unchanged row is not laid out again.
+    sigs: Vec<u64>,
     dirty: Vec<bool>,
     /// Set when something changed that alacritty does not report as damage (a selection drag).
     pub invalidate: bool,
@@ -107,6 +109,7 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
         cache.key = Some(key);
         cache.invalidate = false;
         cache.rows = vec![RowPaint::default(); rows];
+        cache.sigs = vec![u64::MAX; rows];
         cache.dirty = vec![true; rows];
     }
     let damaged: Vec<usize> = match term.damage() {
@@ -124,7 +127,11 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
     for r in 0..rows {
         if cache.dirty[r] {
             cache.dirty[r] = false;
-            cache.rows[r] = build_row(painter, &term, r, offset, cols, pal, font, cell, selection.as_ref());
+            let sig = row_signature(&term, r, offset, cols, pal, selection.as_ref());
+            if sig != cache.sigs[r] {
+                cache.sigs[r] = sig;
+                cache.rows[r] = build_row(painter, &term, r, offset, cols, pal, font, cell, selection.as_ref());
+            }
         }
     }
 
@@ -171,6 +178,25 @@ fn cell_rect(origin: Pos2, row: usize, col: usize, width: usize, cell: Vec2) -> 
         origin + Vec2::new(col as f32 * cell.x, row as f32 * cell.y),
         Vec2::new(cell.x * width as f32, cell.y),
     )
+}
+
+/// A hash of what a row looks like: its characters, colours, styles and selection. Two rows with
+/// the same signature lay out to the same text, so the second one is not laid out again.
+fn row_signature(term: &Term<Listener>, row: usize, offset: usize, cols: usize, pal: &Palette, selection: Option<&SelectionRange>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let line = Line(row as i32 - offset as i32);
+    let grid = term.grid();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for col in 0..cols {
+        let point = Point::new(line, Column(col));
+        let c = &grid[point];
+        c.c.hash(&mut hasher);
+        pal.resolve(c.fg).hash(&mut hasher);
+        pal.resolve(c.bg).hash(&mut hasher);
+        c.flags.bits().hash(&mut hasher);
+        selection.is_some_and(|s| s.contains(point)).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Lay out one viewport row: backgrounds per cell, text per run of same-coloured cells.
