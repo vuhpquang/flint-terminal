@@ -62,6 +62,18 @@ sudo apt install ./flint_0.1.0_amd64.deb
 
 In the second command, replace 0.1.0 with the newest version on the release page. On Linux, Flint offers new versions and opens the release page; it does not install them in place.
 
+Run `flint` from a terminal, or find Flint in the application menu.
+
+To remove it:
+
+```sh
+# installed with the script
+curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-linux.sh | sh -s -- --uninstall
+
+# installed with the .deb
+sudo apt remove flint
+```
+
 ## License
 
 All rights reserved for now.
