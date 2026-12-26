@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 pub const REPO: &str = "vuhpquang/flint-terminal";
+pub const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 pub const BUNDLE_ID: &str = "com.vuhpquang.flint";
 
 #[derive(Clone, Debug)]
@@ -71,12 +72,29 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     }))
 }
 
+/// A failed install. `code` is a fixed word safe to send to telemetry; `message` is for the UI only.
+#[derive(Debug)]
+pub struct InstallError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn fail(code: &'static str, message: impl Into<String>) -> InstallError {
+    InstallError { code, message: message.into() }
+}
+
 /// Download, verify and stage the release, then swap it in once this process exits.
 /// Returns after the swap is scheduled; the caller should quit.
-pub fn install(release: &Release) -> Result<(), String> {
+///
+/// The new bundle must satisfy the designated requirement of the running copy (the same
+/// signing identity). GitHub alone is not trusted: a release by anyone else is refused.
+pub fn install(release: &Release) -> Result<(), InstallError> {
+    let current = current_app_bundle().ok_or_else(|| fail("not_bundled", "Flint is not running from an .app bundle"))?;
+    let requirement = pinned_requirement(&current)?;
+
     let work = std::env::temp_dir().join(format!("flint-update-{}", release.version));
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&work).map_err(|e| fail("extract", e.to_string()))?;
     let zip = work.join("update.zip");
 
     let mut req = ureq::get(&release.asset_url)
@@ -87,30 +105,52 @@ pub fn install(release: &Release) -> Result<(), String> {
     if let Ok(token) = std::env::var("FLINT_GITHUB_TOKEN") {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
-    let mut body = req.call().map_err(|e| format!("Download failed ({e})"))?;
+    let mut body = req.call().map_err(|e| fail("download", format!("Download failed ({e})")))?;
     let bytes = body
         .body_mut()
         .with_config()
-        .limit(512 * 1024 * 1024)
+        .limit(MAX_DOWNLOAD)
         .read_to_vec()
-        .map_err(|e| format!("Download failed ({e})"))?;
-    std::fs::write(&zip, bytes).map_err(|e| e.to_string())?;
+        .map_err(|e| fail("download", format!("Download failed ({e})")))?;
+    std::fs::write(&zip, bytes).map_err(|e| fail("download", e.to_string()))?;
 
     // ditto keeps the signature and the executable bit; the zip crate would not.
-    run("ditto", &["-x", "-k", path_str(&zip), path_str(&work)])?;
+    run("ditto", &["-x", "-k", path_str(&zip), path_str(&work)]).map_err(|e| fail("extract", e))?;
     let new_app = work.join("Flint.app");
     if !new_app.is_dir() {
-        return Err("The download has no Flint.app".into());
+        return Err(fail("extract", "The download has no Flint.app"));
     }
-    let id = run_output("plutil", &["-extract", "CFBundleIdentifier", "raw", path_str(&new_app.join("Contents/Info.plist"))])?;
+    let id = run_output("plutil", &["-extract", "CFBundleIdentifier", "raw", path_str(&new_app.join("Contents/Info.plist"))])
+        .map_err(|e| fail("bundle_id", e))?;
     if id.trim() != BUNDLE_ID {
-        return Err("The download is not Flint".into());
+        return Err(fail("bundle_id", "The download is not Flint"));
     }
     run("codesign", &["--verify", "--deep", "--strict", path_str(&new_app)])
-        .map_err(|e| format!("Signature check failed ({e})"))?;
+        .map_err(|e| fail("signature", format!("Signature check failed ({e})")))?;
+    run("codesign", &["--verify", "--deep", "--strict", &format!("-R={requirement}"), path_str(&new_app)]).map_err(|_| {
+        fail(
+            "identity",
+            "This update was not signed by the same identity as this copy of Flint. Install it by hand.",
+        )
+    })?;
 
-    let current = current_app_bundle().ok_or("Flint is not running from an .app bundle")?;
-    schedule_swap(&current, &new_app)
+    schedule_swap(&current, &new_app).map_err(|e| fail("install", e))
+}
+
+/// The designated requirement of the running copy, read from its signature.
+fn pinned_requirement(app: &Path) -> Result<String, InstallError> {
+    let out = Command::new("codesign")
+        .args(["-d", "-r-"])
+        .arg(app)
+        .output()
+        .map_err(|e| fail("identity", e.to_string()))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // codesign prints "# designated => <requirement>".
+    text.lines()
+        .find_map(|l| l.split_once("designated => ").map(|(_, r)| r))
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| fail("identity", "This copy of Flint has no signing identity to check updates against"))
 }
 
 /// `Flint.app` that contains the running executable.

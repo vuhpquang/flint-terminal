@@ -23,7 +23,7 @@ use crate::render;
 use crate::settings::Settings;
 use crate::telemetry::Telemetry;
 use crate::theme::{Palette, ThemeMode};
-use crate::updater::{self, Release};
+use crate::updater::{self, InstallError, Release};
 use crate::util::{cwd_of, git_branch, now_secs, short_name};
 
 const PAD: f32 = 8.0;
@@ -49,7 +49,7 @@ struct Probe {
 
 enum UpdateMsg {
     Checked { manual: bool, result: Result<Option<Release>, String> },
-    Installed(Result<(), String>),
+    Installed(Result<(), InstallError>),
 }
 
 pub struct FlintApp {
@@ -385,8 +385,9 @@ impl FlintApp {
                 }
                 UpdateMsg::Installed(Err(e)) => {
                     self.installing = false;
-                    self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.clone() }));
-                    self.update_error = Some(e);
+                    // Only the fixed code goes to usage data; the message stays on screen.
+                    self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.code }));
+                    self.update_error = Some(e.message);
                 }
             }
         }
@@ -499,7 +500,9 @@ impl FlintApp {
                 Event::Paste(text) => {
                     let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
                     if bracketed {
-                        pane.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+                        // An ESC in the pasted text could end the paste early; drop them.
+                        let clean = text.replace('\x1b', "");
+                        pane.write(format!("\x1b[200~{clean}\x1b[201~").as_bytes());
                     } else {
                         pane.write(text.as_bytes());
                     }
