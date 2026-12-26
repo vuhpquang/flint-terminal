@@ -136,6 +136,10 @@ pub struct FlintApp {
     bell_flash: HashMap<PaneId, Instant>,
     /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
     quit_key_taken: bool,
+    /// Tab being dragged to a new place in the sidebar.
+    drag_tab: Option<usize>,
+    /// Last key press or typed text: the cursor stays solid for a moment after typing.
+    last_input: Instant,
     /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
     font_db: Option<fontdb::Database>,
     font_picker: bool,
@@ -207,6 +211,8 @@ impl FlintApp {
             preedit: String::new(),
             bell_flash: HashMap::new(),
             quit_key_taken: false,
+            drag_tab: None,
+            last_input: Instant::now(),
             font_db: None,
             font_picker: false,
             started_at: Instant::now(),
@@ -432,6 +438,11 @@ impl FlintApp {
         for pane in self.panes.values() {
             pane.write(format!("{cmd}\r").as_bytes());
         }
+    }
+
+    /// The cursor is solid while typing, then blinks every half second.
+    fn cursor_on(&self) -> bool {
+        self.last_input.elapsed() < Duration::from_millis(800) || (self.started_at.elapsed().as_millis() / 530) % 2 == 0
     }
 
     fn feature(&mut self, name: &str) {
@@ -821,6 +832,7 @@ impl FlintApp {
         // Typing goes to the bottom of the output, as in every terminal.
         if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_))) {
             pane.term.lock().scroll_display(Scroll::Bottom);
+            self.last_input = Instant::now();
         }
         for event in events {
             match event {
@@ -865,10 +877,15 @@ impl FlintApp {
         let mut select = None;
         let mut close = None;
         let mut rename = None;
+        let mut row_rects = Vec::new();
         ui.add_space(6.0);
         for i in 0..self.tabs.len() {
             let (title, sub) = self.tab_label(i);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click_and_drag());
+            row_rects.push(rect);
+            if resp.drag_started() {
+                self.drag_tab = Some(i);
+            }
             let hovered = resp.hovered();
             let active = i == self.active;
             let attention = self.tabs[i].attention;
@@ -950,6 +967,18 @@ impl FlintApp {
                 }
             }
         }
+        // Dropping a dragged tab on another row moves it there.
+        if let Some(from) = self.drag_tab {
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.drag_tab = None;
+                let drop_y = ui.input(|i| i.pointer.interact_pos()).map(|p| p.y);
+                if let Some(to) = drop_y.and_then(|y| row_rects.iter().position(|r| y >= r.top() && y < r.bottom())) {
+                    if to != from {
+                        self.move_tab(from, to);
+                    }
+                }
+            }
+        }
         if let Some(i) = select {
             self.select_tab(i);
         }
@@ -959,6 +988,21 @@ impl FlintApp {
         if let Some(i) = close {
             self.close_tab(i, ctx);
         }
+    }
+
+    /// Move a tab to a new position, keeping the active tab active.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = if self.active == from {
+            to
+        } else if from < self.active && self.active <= to {
+            self.active - 1
+        } else if to <= self.active && self.active < from {
+            self.active + 1
+        } else {
+            self.active
+        };
     }
 
     fn start_rename(&mut self, index: usize) {
@@ -1018,6 +1062,7 @@ impl FlintApp {
         let mut rects = Vec::new();
         tab_layout.rects(area, &mut rects);
         self.last_rects.insert(tab_index, rects.clone());
+        let mut pane_to_close: Option<PaneId> = None;
 
         let painter = ui.painter_at(full);
         painter.rect_filled(full, 0.0, pal.bg);
@@ -1037,9 +1082,10 @@ impl FlintApp {
 
             let text_rect = rect.shrink(TEXT_INSET);
             let (cols, rows) = render::grid_fit(text_rect, cell);
+            let show_cursor = is_focused && self.cursor_on();
             if let Some(pane) = self.panes.get_mut(id) {
                 pane.resize(cols, rows, (cell.x, cell.y));
-                render::draw_pane(&painter, pane, text_rect.min, &pal, font, cell);
+                render::draw_pane(&painter, pane, text_rect.min, &pal, font, cell, show_cursor);
                 if pane.exited {
                     painter.text(
                         rect.left_bottom() + Vec2::new(14.0, -12.0),
@@ -1083,6 +1129,17 @@ impl FlintApp {
                     self.pane_menu = Some((*id, p));
                 }
             }
+            // With several panes, a × appears at the top right of the pane under the pointer.
+            if rects.len() > 1 {
+                let mark = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.top() + 16.0), Vec2::splat(20.0));
+                let hover = ui.input(|i| i.pointer.hover_pos());
+                if hover.is_some_and(|p| rect.contains(p)) {
+                    painter.text(mark.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(15.0), if hover.is_some_and(|p| mark.contains(p)) { pal.text } else { pal.muted });
+                    if ui.input(|i| i.pointer.primary_clicked()) && hover.is_some_and(|p| mark.contains(p)) {
+                        pane_to_close = Some(*id);
+                    }
+                }
+            }
             // ⌘-click opens a web link under the pointer.
             if resp.clicked() && ctx.input(|i| i.modifiers.command) {
                 if let (Some(pos), Some(pane)) = (resp.interact_pointer_pos(), self.panes.get(id)) {
@@ -1122,6 +1179,12 @@ impl FlintApp {
                 }
                 pane.paint.invalidate = true;
             }
+            if resp.drag_stopped() && self.settings.copy_on_select {
+                let text = pane.term.lock().selection_to_string();
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    ctx.copy_text(text);
+                }
+            }
             if resp.clicked() {
                 pane.term.lock().selection = None;
                 pane.paint.invalidate = true;
@@ -1136,6 +1199,10 @@ impl FlintApp {
         }
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.mouse_pane = None;
+        }
+        if let Some(id) = pane_to_close {
+            self.tabs[tab_index].focused = id;
+            self.close_pane(ctx);
         }
         ui.allocate_rect(full, Sense::hover());
     }
@@ -1347,6 +1414,10 @@ impl FlintApp {
                             &mut self.settings.cursor,
                             &[(CursorChoice::Block, "Khối"), (CursorChoice::Beam, "Vạch"), (CursorChoice::Underline, "Gạch")],
                         );
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Sao chép khi chọn", Some("Chọn bằng chuột là chép luôn vào clipboard"), |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.copy_on_select).clicked();
                     });
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Shell", Some("Để trống để dùng shell đăng nhập"), |ui| {
@@ -1868,6 +1939,8 @@ impl eframe::App for FlintApp {
             self.quit_key_taken = take_quit_key_from_menu();
         }
         self.dropped_files(ctx);
+        // The cursor blinks; wake up for the next phase.
+        ctx.request_repaint_after(Duration::from_millis(530));
         self.find_bar_ui(ctx);
         self.tab_menu_ui(ctx);
         self.quit_dialog_ui(ctx);

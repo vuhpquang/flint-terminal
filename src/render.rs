@@ -88,7 +88,8 @@ pub struct PaintCache {
 }
 
 /// Paint one pane's text grid. `origin` is the top-left of the text area.
-pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette, font: &FontId, cell: Vec2) {
+/// `show_cursor` is false for panes that are not focused, and during the off phase of the blink.
+pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette, font: &FontId, cell: Vec2, show_cursor: bool) {
     let (cols, rows) = (pane.cols, pane.rows);
     let mut term = pane.term.lock();
     let offset = term.grid().display_offset();
@@ -143,7 +144,7 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
         }
     }
 
-    if cursor.shape != CursorShape::Hidden {
+    if show_cursor && cursor.shape != CursorShape::Hidden {
         let row = cursor.point.line.0 + offset as i32;
         if row >= 0 && (row as usize) < rows {
             let r = cell_rect(origin, row as usize, cursor.point.column.0, 1, cell);

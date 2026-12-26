@@ -44,6 +44,8 @@ pub struct Settings {
     pub cursor: CursorChoice,
     /// Shell to start; empty means the login shell.
     pub shell: String,
+    /// Copy the text as soon as a selection is made with the mouse.
+    pub copy_on_select: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             scrollback: 5_000,
             cursor: CursorChoice::default(),
             shell: String::new(),
+            copy_on_select: true,
         }
     }
 }
