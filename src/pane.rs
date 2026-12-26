@@ -19,17 +19,30 @@ use crate::layout::PaneId;
 use crate::render::PaintCache;
 
 /// Forwards terminal events to the UI thread, tagged with the pane id.
+///
+/// Output only wakes the UI when the pane is on screen; a background tab's output is picked up
+/// the next time the UI runs. Anything else (bell, exit, title) always wakes it.
 #[derive(Clone)]
 pub struct Listener {
     pub id: PaneId,
     pub tx: Sender<(PaneId, Event)>,
     pub ctx: egui::Context,
+    pub visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        let visible = self.visible.load(std::sync::atomic::Ordering::Relaxed);
+        let is_output = matches!(event, Event::Wakeup);
         let _ = self.tx.send((self.id, event));
-        self.ctx.request_repaint();
+        if is_output {
+            // Output bursts are drawn at most every 16 ms (about 60 frames a second).
+            if visible {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        } else {
+            self.ctx.request_repaint();
+        }
     }
 }
 
@@ -78,6 +91,8 @@ pub struct Pane {
     pub master_fd: std::os::fd::RawFd,
     /// Cached rows of the grid, see `render::PaintCache`.
     pub paint: PaintCache,
+    /// Whether the pane is on screen (its tab is the active one); see `Listener`.
+    pub visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// When the shell was started, and whether its first output has arrived (profiling).
     pub spawned: std::time::Instant,
     pub got_output: bool,
@@ -93,7 +108,8 @@ impl Pane {
         tx: Sender<(PaneId, Event)>,
         ctx: egui::Context,
     ) -> io::Result<Pane> {
-        let listener = Listener { id, tx, ctx };
+        let visible = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listener = Listener { id, tx, ctx, visible: visible.clone() };
         let term = Term::new(
             Config {
                 scrolling_history: opts.scrollback,
@@ -141,6 +157,7 @@ impl Pane {
             program: None,
             master_fd,
             paint: PaintCache::default(),
+            visible,
             spawned: std::time::Instant::now(),
             got_output: false,
         })

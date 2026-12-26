@@ -30,6 +30,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([480.0, 300.0]),
         ..Default::default()
     };
+    profile::mark(process_start, "run_native_called");
     eframe::run_native(
         "Flint",
         options,

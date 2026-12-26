@@ -79,3 +79,18 @@ impl Profile {
         self.window_start = Instant::now();
     }
 }
+
+/// A startup milestone, in milliseconds since the process started. Only with `FLINT_PROFILE=1`.
+pub fn mark(process_start: Instant, label: &str) {
+    if std::env::var_os("FLINT_PROFILE").is_some() {
+        eprintln!("[profile] {label}_ms={:.1}", process_start.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+/// How long one operation on the UI thread took (for example, starting a shell). Only with
+/// `FLINT_PROFILE=1`; prints each one, so keep it to rare operations.
+pub fn duration(label: &str, took: std::time::Duration) {
+    if std::env::var_os("FLINT_PROFILE").is_some() {
+        eprintln!("[profile] {label}_ms={:.2}", took.as_secs_f64() * 1000.0);
+    }
+}

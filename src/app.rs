@@ -153,6 +153,7 @@ pub struct FlintApp {
 
 impl FlintApp {
     pub fn new(cc: &eframe::CreationContext<'_>, process_start: Instant) -> Self {
+        crate::profile::mark(process_start, "app_new");
         let mut settings = Settings::load();
         let (term_tx, term_rx) = mpsc::channel();
         let (probe_tx, probe_rx) = mpsc::channel();
@@ -227,10 +228,12 @@ impl FlintApp {
             app.font_db = Some(fonts::load_database());
         }
         install_fonts(&cc.egui_ctx, &app.settings.font_family, app.font_db.as_ref());
+        crate::profile::mark(process_start, "fonts_installed");
         match Session::load() {
             Some(session) => app.restore(&cc.egui_ctx, session),
             None => app.new_tab_in(&cc.egui_ctx, None),
         }
+        crate::profile::mark(process_start, "panes_started");
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
         app.quit_prompt = std::env::var_os("FLINT_SHOW_QUIT").is_some();
@@ -262,7 +265,10 @@ impl FlintApp {
     fn spawn_pane(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
         let id = self.fresh_id();
         let opts = self.pane_opts();
-        match Pane::spawn(id, cwd.as_deref(), &opts, 80, 24, self.term_tx.clone(), ctx.clone()) {
+        let started = Instant::now();
+        let spawned = Pane::spawn(id, cwd.as_deref(), &opts, 80, 24, self.term_tx.clone(), ctx.clone());
+        crate::profile::duration("pane_spawn", started.elapsed());
+        match spawned {
             Ok(pane) => {
                 self.panes.insert(id, pane);
                 Some(id)
@@ -725,6 +731,19 @@ impl FlintApp {
     }
 
     // Input
+
+    /// Mark the panes of the active tab as on screen, so only their output wakes the UI.
+    fn sync_visibility(&self) {
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let mut ids = Vec::new();
+            tab.layout.panes(&mut ids);
+            for id in ids {
+                if let Some(pane) = self.panes.get(&id) {
+                    pane.visible.store(index == self.active, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let cmd = Modifiers::COMMAND;
@@ -1909,6 +1928,7 @@ impl eframe::App for FlintApp {
         let font = FontId::monospace(self.settings.font_size);
         let cell = render::cell_size(ctx, &font);
 
+        self.sync_visibility();
         self.drain_terminal_events(ctx);
         self.poll_probes(ctx);
         self.poll_updates(ctx);
