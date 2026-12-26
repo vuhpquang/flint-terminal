@@ -846,11 +846,13 @@ impl FlintApp {
         if consume(ctx, sc(cmd, Key::W)) {
             self.close_pane(ctx);
         }
-        if consume(ctx, sc(cmd, Key::D)) {
-            self.split(ctx, true);
-        }
+        // Shift first: egui lets a shortcut without Shift match a press that has Shift too,
+        // so ⌘D would otherwise swallow ⌘⇧D.
         if consume(ctx, sc(cmd_shift, Key::D)) {
             self.split(ctx, false);
+        }
+        if consume(ctx, sc(cmd, Key::D)) {
+            self.split(ctx, true);
         }
         if consume(ctx, sc(cmd, Key::Plus)) || consume(ctx, sc(cmd, Key::Equals)) {
             self.settings.font_size = (self.settings.font_size + 1.0).min(32.0);
