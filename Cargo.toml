@@ -16,6 +16,9 @@ ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 fontdb = "0.23"
 arboard = "3"
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSMenu", "NSMenuItem"] }
+objc2-foundation = { version = "0.2", features = ["NSString"] }
 
 [profile.release]
 lto = "thin"

@@ -22,7 +22,8 @@ use crate::pane::{Pane, PaneOpts};
 use crate::fonts;
 use crate::session::{Node, Session, TabState};
 use crate::settings::CursorChoice;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::{Column, Direction, Line, Point};
+use alacritty_terminal::term::search::RegexSearch;
 use crate::widgets;
 use alacritty_terminal::vte::ansi::CursorShape;
 use crate::profile::Profile;
@@ -125,6 +126,16 @@ pub struct FlintApp {
     mouse_button: Option<u8>,
     /// The confirmation shown before the last tab (and so Flint) closes.
     quit_prompt: bool,
+    /// Set once the user confirmed closing; the window close is then let through.
+    quit_confirmed: bool,
+    /// Find bar: the query, and whether its field should take focus this frame.
+    find: Option<(String, bool)>,
+    /// Text being composed by an input method (not yet committed).
+    preedit: String,
+    /// When each pane last rang the bell, for the flash.
+    bell_flash: HashMap<PaneId, Instant>,
+    /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
+    quit_key_taken: bool,
     /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
     font_db: Option<fontdb::Database>,
     font_picker: bool,
@@ -191,6 +202,11 @@ impl FlintApp {
             last_session_check: Instant::now(),
             mouse_button: None,
             quit_prompt: false,
+            quit_confirmed: false,
+            find: None,
+            preedit: String::new(),
+            bell_flash: HashMap::new(),
+            quit_key_taken: false,
             font_db: None,
             font_picker: false,
             started_at: Instant::now(),
@@ -524,7 +540,10 @@ impl FlintApp {
                         }
                     }
                 }
-                TermEvent::Bell => self.mark_attention(tab_index),
+                TermEvent::Bell => {
+                    self.bell_flash.insert(id, Instant::now());
+                    self.mark_attention(tab_index);
+                }
                 TermEvent::ChildExit(_) | TermEvent::Exit => {
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.exited = true;
@@ -728,6 +747,10 @@ impl FlintApp {
             self.settings.font_size = 13.0;
             self.settings.save();
         }
+        if consume(ctx, sc(cmd, Key::F)) {
+            let query = self.find.take().map(|(q, _)| q).unwrap_or_default();
+            self.find = Some((query, true));
+        }
         if consume(ctx, sc(cmd, Key::A)) {
             self.select_all_focused();
         }
@@ -808,7 +831,11 @@ impl FlintApp {
                 }
                 Event::Text(text) => pane.write(text.as_bytes()),
                 // Input methods (Telex, Unikey, …) deliver the finished text as a commit.
-                Event::Ime(egui::ImeEvent::Commit(text)) => pane.write(text.as_bytes()),
+                Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    self.preedit.clear();
+                    pane.write(text.as_bytes());
+                }
+                Event::Ime(egui::ImeEvent::Preedit(text)) => self.preedit = text,
                 Event::Paste(text) => {
                     let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
                     if bracketed {
@@ -1024,6 +1051,29 @@ impl FlintApp {
                 }
             }
 
+            // The bell flashes the pane's outline briefly.
+            if let Some(at) = self.bell_flash.get(id).copied() {
+                if at.elapsed() < Duration::from_millis(250) {
+                    painter.rect_stroke(rect.shrink(1.0), CARD_RADIUS, Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Inside);
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            // Text being composed by an input method is shown at the cursor, underlined.
+            if is_focused && !self.preedit.is_empty() {
+                if let Some(pane) = self.panes.get(id) {
+                    let term = pane.term.lock();
+                    let cursor = term.renderable_content().cursor.point;
+                    let row = cursor.line.0 + term.grid().display_offset() as i32;
+                    drop(term);
+                    if row >= 0 {
+                        let pos = text_rect.min + Vec2::new(cursor.column.0 as f32 * cell.x, row as f32 * cell.y);
+                        let galley = painter.layout_no_wrap(self.preedit.clone(), font.clone(), pal.text);
+                        let width = galley.size().x;
+                        painter.galley(pos, galley, pal.text);
+                        painter.rect_filled(Rect::from_min_size(Pos2::new(pos.x, pos.y + cell.y - 2.0), Vec2::new(width, 1.0)), 0.0, pal.text);
+                    }
+                }
+            }
             let resp = ui.interact(*rect, Id::new(("pane", *id)), Sense::click_and_drag());
             if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
                 self.tabs[tab_index].focused = *id;
@@ -1031,6 +1081,16 @@ impl FlintApp {
             if resp.secondary_clicked() {
                 if let Some(p) = resp.interact_pointer_pos() {
                     self.pane_menu = Some((*id, p));
+                }
+            }
+            // ⌘-click opens a web link under the pointer.
+            if resp.clicked() && ctx.input(|i| i.modifiers.command) {
+                if let (Some(pos), Some(pane)) = (resp.interact_pointer_pos(), self.panes.get(id)) {
+                    let offset = pane.term.lock().grid().display_offset();
+                    let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
+                    if let Some(url) = url_at(&pane.term.lock(), point) {
+                        let _ = std::process::Command::new("open").arg(url).spawn();
+                    }
                 }
             }
             // A program that asked for mouse reports gets the mouse; Shift keeps selection for us.
@@ -1363,6 +1423,113 @@ impl FlintApp {
         let _ = ctx;
     }
 
+    /// Files dropped on the window are typed into the focused terminal as their paths.
+    fn dropped_files(&mut self, ctx: &egui::Context) {
+        let paths: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<PathBuf>>())
+            .into_iter()
+            .map(|p| shell_quote(&p.to_string_lossy()))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if let Some(pane) = self.panes.get(&tab.focused) {
+            pane.write(format!("{} ", paths.join(" ")).as_bytes());
+        }
+    }
+
+    /// The find bar (⌘F): searches the focused pane's scrollback. Enter goes forward, ⇧Enter back.
+    fn find_bar_ui(&mut self, ctx: &egui::Context) {
+        let Some((query, focus)) = self.find.clone() else { return };
+        let pal = self.pal;
+        let mut query = query;
+        let mut focus = focus;
+        let mut step: Option<bool> = None;
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut changed = false;
+        egui::Area::new(Id::new("find-bar"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 56.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(egui::TextEdit::singleline(&mut query).desired_width(200.0).hint_text("Tìm trong terminal"));
+                            if focus {
+                                edit.request_focus();
+                                focus = false;
+                            }
+                            if edit.changed() {
+                                changed = true;
+                            }
+                            if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                step = Some(!ui.input(|i| i.modifiers.shift));
+                            }
+                            if widgets::button(ui, &pal, "↓", true).clicked() {
+                                step = Some(true);
+                            }
+                            if widgets::button(ui, &pal, "↑", true).clicked() {
+                                step = Some(false);
+                            }
+                            if widgets::button(ui, &pal, "×", true).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.find = None;
+            return;
+        }
+        if changed {
+            self.find_step(&query, None);
+        } else if let Some(forward) = step {
+            self.find_step(&query, Some(forward));
+        }
+        self.find = Some((query, focus));
+    }
+
+    /// Select the next (or previous) match of `query` in the focused pane. `None` searches from the
+    /// top when the query changed.
+    fn find_step(&mut self, query: &str, forward: Option<bool>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(pane) = self.panes.get(&tab.focused) else { return };
+        if query.is_empty() {
+            pane.term.lock().selection = None;
+            return;
+        }
+        let Ok(mut regex) = RegexSearch::new(query) else { return };
+        let mut term = pane.term.lock();
+        let forward = forward.unwrap_or(true);
+        let top = term.grid().topmost_line();
+        let bottom = term.grid().bottommost_line();
+        let current = term.selection.as_ref().and_then(|s| s.to_range(&term));
+        let found = if forward {
+            let origin = current.as_ref().map(|r| r.end).unwrap_or(Point::new(top, Column(0)));
+            term.search_next(&mut regex, origin, Direction::Right, Side::Left, None)
+                .or_else(|| term.search_next(&mut regex, Point::new(top, Column(0)), Direction::Right, Side::Left, None))
+        } else {
+            let origin = current.as_ref().map(|r| r.start).unwrap_or(Point::new(bottom, Column(pane.cols.saturating_sub(1))));
+            term.search_next(&mut regex, origin, Direction::Left, Side::Right, None).or_else(|| {
+                term.search_next(&mut regex, Point::new(bottom, Column(pane.cols.saturating_sub(1))), Direction::Left, Side::Right, None)
+            })
+        };
+        if let Some(m) = found {
+            let mut sel = Selection::new(SelectionType::Simple, *m.start(), Side::Left);
+            sel.update(*m.end(), Side::Right);
+            term.selection = Some(sel);
+            term.scroll_to_point(*m.start());
+        }
+        drop(term);
+        if let Some(p) = self.panes.get_mut(&tab.focused) {
+            p.paint.invalidate = true;
+        }
+    }
+
     /// The confirmation before the last tab closes, which closes Flint.
     fn quit_dialog_ui(&mut self, ctx: &egui::Context) {
         if !self.quit_prompt {
@@ -1409,6 +1576,7 @@ impl FlintApp {
             });
         if confirm {
             self.quit_prompt = false;
+            self.quit_confirmed = true;
             self.save_session();
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if cancel {
@@ -1690,6 +1858,17 @@ impl eframe::App for FlintApp {
                 self.central_ui(ui, ctx, cell, &font);
             });
 
+        // Closing the window (red button, or Quit with ⌘Q) asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.quit_prompt = true;
+        }
+        #[cfg(target_os = "macos")]
+        if !self.quit_key_taken {
+            self.quit_key_taken = take_quit_key_from_menu();
+        }
+        self.dropped_files(ctx);
+        self.find_bar_ui(ctx);
         self.tab_menu_ui(ctx);
         self.quit_dialog_ui(ctx);
         self.pane_menu_ui(ctx);
@@ -1810,5 +1989,57 @@ fn push_mouse(out: &mut Vec<u8>, sgr: bool, code: u8, col: usize, row: usize, pr
         if col < 222 && row < 222 {
             out.extend_from_slice(&[0x1b, b'[', b'M', 32 + code, 32 + col as u8 + 1, 32 + row as u8 + 1]);
         }
+    }
+}
+
+/// A word of a terminal row that is a web link, when the cell at `point` lies inside one.
+fn url_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) -> Option<String> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let row: Vec<char> = (0..cols).map(|c| grid[Point::new(point.line, Column(c))].c).collect();
+    let at = point.column.0.min(cols.saturating_sub(1));
+    if row.get(at).is_none_or(|c| c.is_whitespace()) {
+        return None;
+    }
+    let start = (0..at).rev().find(|&c| row[c].is_whitespace()).map_or(0, |c| c + 1);
+    let end = (at..cols).find(|&c| row[c].is_whitespace()).unwrap_or(cols);
+    let word: String = row[start..end].iter().collect();
+    let word = word.trim_end_matches(|c: char| ")]}>,.;:'\"".contains(c));
+    (word.starts_with("https://") || word.starts_with("http://")).then(|| word.to_string())
+}
+
+/// A path as one shell word: plain, or in single quotes.
+fn shell_quote(path: &str) -> String {
+    if path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c)) {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// On macOS the app menu's Quit carries ⌘Q, which terminates without asking. Removing that key
+/// equivalent sends ⌘Q to the window instead, where Flint asks first. Returns true when done.
+#[cfg(target_os = "macos")]
+fn take_quit_key_from_menu() -> bool {
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    // SAFETY: we hold the main-thread marker, and only read and change the app's own menu items.
+    unsafe {
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(menu) = app.mainMenu() else { return false };
+    let mut found = false;
+    for item in menu.itemArray().iter() {
+        if let Some(sub) = item.submenu() {
+            for sub_item in sub.itemArray().iter() {
+                if sub_item.keyEquivalent().to_string() == "q" {
+                    sub_item.setKeyEquivalent(&NSString::from_str(""));
+                    found = true;
+                }
+            }
+        }
+    }
+    found
     }
 }
