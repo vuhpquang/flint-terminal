@@ -1638,7 +1638,13 @@ impl FlintApp {
         }
         let Some(tab) = self.tabs.get(self.active) else { return };
         if let Some(pane) = self.panes.get(&tab.focused) {
-            pane.write(format!("{} ", paths.join(" ")).as_bytes());
+            let text = format!("{} ", paths.join(" "));
+            // Inside a bracketed paste the shell does not run what it reads.
+            if pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+                pane.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+            } else {
+                pane.write(text.as_bytes());
+            }
         }
     }
 
@@ -2231,6 +2237,10 @@ fn url_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) 
 /// A path as one shell word: plain, or in single quotes. `None` when the path cannot be quoted safely.
 #[cfg(unix)]
 fn shell_quote(path: &str) -> Option<String> {
+    // A newline or other control character would run or split the command: such a path is not typed.
+    if path.chars().any(char::is_control) {
+        return None;
+    }
     if path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c)) {
         Some(path.to_string())
     } else {
@@ -2243,7 +2253,8 @@ fn shell_quote(path: &str) -> Option<String> {
 /// at all rather than escaped.
 #[cfg(windows)]
 fn shell_quote(path: &str) -> Option<String> {
-    if path.chars().any(|c| "'\"`$\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) {
+    // cmd.exe metacharacters too, in case the shell is cmd: such a path is not typed either.
+    if path.chars().any(|c| char::is_control(c) || "'\"`$&|<>^%!()\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) {
         return None;
     }
     if path.chars().all(|c| c.is_ascii_alphanumeric() || "\\/._-+:@%".contains(c)) {
