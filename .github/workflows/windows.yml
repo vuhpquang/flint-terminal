@@ -9,6 +9,10 @@ on:
       tag:
         description: "Tag to build, e.g. v0.1.0"
         required: true
+      installer_check:
+        description: "Also run scripts/install-windows.ps1 against the newest public release (needs that release to exist)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -57,16 +61,23 @@ jobs:
             dist/${{ env.NAME }}.zip.sha256
           if-no-files-found: error
 
-  # The installer script, as a user runs it, against the newest published release (checks the parser only
-  # until a Windows release exists). It is served from main, so main's script is tested.
+  # The installer script, as a user runs it, against the newest public release: install, check, remove.
   installer:
+    if: ${{ inputs.installer_check }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Parse the installer
+        with:
+          ref: main
+      - name: Install with scripts/install-windows.ps1
         shell: pwsh
         run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install-windows.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
-          Write-Host "install-windows.ps1 parses"
+          $ErrorActionPreference = 'Stop'
+          irm https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-windows.ps1 | iex
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Flint\flint.exe'
+          if (-not (Test-Path $exe)) { throw 'flint.exe was not installed' }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Flint.lnk'))) { throw 'no Start menu shortcut' }
+          $env:FLINT_UNINSTALL = '1'
+          irm https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-windows.ps1 | iex
+          if (Test-Path $exe) { throw 'flint.exe was not removed' }
+          Write-Host 'installer round trip ok'
