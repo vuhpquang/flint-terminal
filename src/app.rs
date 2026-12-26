@@ -31,13 +31,20 @@ const PAD: f32 = 8.0;
 const CARD_RADIUS: f32 = 10.0;
 const TEXT_INSET: f32 = 10.0;
 const DEFAULT_BENCH_CMD: &str = "perl -e '$|=1; $i=0; while(1){ printf(\"\\e[2K\\r* thinking step %d: reading files and editing code\\n\", $i++); select(undef,undef,undef,0.02) }'";
-const SIDEBAR_WIDTH: f32 = 212.0;
 const TAB_ROW: f32 = 46.0;
 const POLL_EVERY: Duration = Duration::from_millis(1500);
 const UPDATE_FIRST: Duration = Duration::from_secs(10);
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
+enum MenuAction {
+    Rename,
+    Split(bool),
+    Close,
+}
+
 pub struct Tab {
+    /// Set by renaming; `None` shows the folder name.
+    pub custom_title: Option<String>,
     pub layout: Layout,
     pub focused: PaneId,
     /// The red dot: something happened here while another tab was in front.
@@ -87,6 +94,10 @@ pub struct FlintApp {
     profile: Profile,
     mouse_pane: Option<PaneId>,
     applied_dark: Option<bool>,
+    /// Tab being renamed (double-click or the menu), its edit buffer, and whether to focus it.
+    renaming: Option<usize>,
+    rename_buf: String,
+    rename_focus: bool,
     last_title: String,
 }
 
@@ -138,8 +149,12 @@ impl FlintApp {
             profile: Profile::from_env(process_start),
             mouse_pane: None,
             applied_dark: None,
+            renaming: None,
+            rename_buf: String::new(),
+            rename_focus: false,
             last_title: String::new(),
         };
+        install_fonts(&cc.egui_ctx);
         app.new_tab_in(&cc.egui_ctx, None);
         app.bench_setup(&cc.egui_ctx);
         app
@@ -172,6 +187,7 @@ impl FlintApp {
     fn new_tab_in(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) {
         if let Some(id) = self.spawn_pane(ctx, cwd) {
             self.tabs.push(Tab {
+                custom_title: None,
                 layout: Layout::Leaf(id),
                 focused: id,
                 attention: false,
@@ -364,8 +380,10 @@ impl FlintApp {
     fn tab_label(&self, index: usize) -> (String, Option<String>) {
         let tab = &self.tabs[index];
         let pane = self.panes.get(&tab.focused);
-        let title = pane
-            .and_then(|p| p.cwd.as_deref().map(short_name))
+        let title = tab
+            .custom_title
+            .clone()
+            .or_else(|| pane.and_then(|p| p.cwd.as_deref().map(short_name)))
             .or_else(|| pane.and_then(|p| p.title.clone()))
             .unwrap_or_else(|| "shell".into());
         let mut parts = Vec::new();
@@ -485,6 +503,9 @@ impl FlintApp {
         if consume(ctx, sc(cmd_shift, Key::D)) {
             self.split(ctx, false);
         }
+        if consume(ctx, sc(cmd, Key::K)) {
+            self.clear_focused();
+        }
         if consume(ctx, sc(cmd, Key::E)) {
             self.sidebar = !self.sidebar;
             self.feature("sidebar");
@@ -575,6 +596,8 @@ impl FlintApp {
         let cmd_held = ui.input(|i| i.modifiers.command);
         let mut select = None;
         let mut close = None;
+        let mut rename = None;
+        let mut menu: Option<(usize, MenuAction)> = None;
         ui.add_space(6.0);
         for i in 0..self.tabs.len() {
             let (title, sub) = self.tab_label(i);
@@ -582,74 +605,139 @@ impl FlintApp {
             let hovered = resp.hovered();
             let active = i == self.active;
             let attention = self.tabs[i].attention;
-            let painter = ui.painter();
+            // The close mark's hit area is 22 pt, on the row, so a click lands on it.
+            let x_rect = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), Vec2::splat(22.0));
+
             let body = rect.shrink2(Vec2::new(6.0, 1.0));
             if active {
-                painter.rect_filled(body, 8.0, pal.selected);
+                ui.painter().rect_filled(body, 8.0, pal.selected);
             } else if hovered {
-                painter.rect_filled(body, 8.0, pal.hover);
+                ui.painter().rect_filled(body, 8.0, pal.hover);
             }
             let x = rect.left() + 16.0;
-            painter.text(
-                Pos2::new(x, rect.top() + 10.0),
-                egui::Align2::LEFT_TOP,
-                &title,
-                FontId::proportional(13.0),
-                pal.text,
-            );
-            if let Some(sub) = &sub {
-                painter.text(
-                    Pos2::new(x, rect.top() + 28.0),
-                    egui::Align2::LEFT_TOP,
-                    sub,
-                    FontId::monospace(11.0),
-                    pal.muted,
+            if self.renaming == Some(i) {
+                let edit_rect = Rect::from_min_max(Pos2::new(x - 4.0, rect.top() + 6.0), Pos2::new(rect.right() - 10.0, rect.top() + 26.0));
+                let edit = ui.put(
+                    edit_rect,
+                    egui::TextEdit::singleline(&mut self.rename_buf).font(FontId::proportional(13.0)),
                 );
+                if self.rename_focus {
+                    edit.request_focus();
+                    self.rename_focus = false;
+                }
+                if ui.input(|inp| inp.key_pressed(Key::Escape)) {
+                    self.renaming = None;
+                } else if edit.lost_focus() {
+                    self.commit_rename();
+                }
+            } else {
+                ui.painter().text(Pos2::new(x, rect.top() + 10.0), egui::Align2::LEFT_TOP, &title, FontId::proportional(13.0), pal.text);
             }
-            // Right edge: the number while ⌘ is held (orange if this tab needs you), else
-            // the close mark on hover. The red dot sits just left of whichever is shown.
+            if let Some(sub) = &sub {
+                ui.painter().text(Pos2::new(x, rect.top() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::monospace(11.0), pal.muted);
+            }
+
+            // Right edge: the number while ⌘ is held (orange when this tab needs you), else the
+            // close mark on hover. The red dot sits just left of whichever is shown.
             let slot = rect.right() - 14.0;
             let showing = if cmd_held && i < 9 {
                 let color = if attention { pal.accent } else { pal.muted };
-                painter.text(
-                    Pos2::new(slot, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    (i + 1).to_string(),
-                    FontId::monospace(12.0),
-                    color,
-                );
+                ui.painter().text(Pos2::new(slot, rect.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), FontId::monospace(12.0), color);
                 true
             } else if hovered {
-                let x_rect = Rect::from_center_size(Pos2::new(slot - 6.0, rect.center().y), Vec2::splat(16.0));
-                let x_resp = ui.interact(x_rect, Id::new(("close", i)), Sense::click());
+                let over = ui.input(|inp| inp.pointer.hover_pos()).is_some_and(|p| x_rect.contains(p));
                 ui.painter().text(
                     x_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "×",
                     FontId::proportional(15.0),
-                    if x_resp.hovered() { pal.text } else { pal.muted },
+                    if over { pal.text } else { pal.muted },
                 );
-                if x_resp.clicked() {
-                    close = Some(i);
-                }
                 true
             } else {
                 false
             };
             if attention {
-                let dot_x = if showing { slot - 22.0 } else { slot - 4.0 };
+                let dot_x = if showing { slot - 26.0 } else { slot - 4.0 };
                 ui.painter().circle_filled(Pos2::new(dot_x, rect.center().y), 4.0, pal.attention);
             }
-            if resp.clicked() && close.is_none() {
-                select = Some(i);
+
+            // Clicks: the mark closes, the rest of the row selects. Middle click closes.
+            if resp.clicked() {
+                let on_mark = hovered && resp.interact_pointer_pos().is_some_and(|p| x_rect.contains(p));
+                if on_mark {
+                    close = Some(i);
+                } else {
+                    select = Some(i);
+                }
+            }
+            if resp.clicked_by(egui::PointerButton::Middle) {
+                close = Some(i);
+            }
+            if resp.double_clicked() {
+                rename = Some(i);
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Rename").clicked() {
+                    menu = Some((i, MenuAction::Rename));
+                    ui.close();
+                }
+                if ui.button("Split Right").clicked() {
+                    menu = Some((i, MenuAction::Split(true)));
+                    ui.close();
+                }
+                if ui.button("Split Down").clicked() {
+                    menu = Some((i, MenuAction::Split(false)));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Close Tab").clicked() {
+                    menu = Some((i, MenuAction::Close));
+                    ui.close();
+                }
+            });
+        }
+        if let Some((i, action)) = menu {
+            match action {
+                MenuAction::Rename => rename = Some(i),
+                MenuAction::Split(vertical) => {
+                    self.select_tab(i);
+                    self.split(ctx, vertical);
+                }
+                MenuAction::Close => close = Some(i),
             }
         }
         if let Some(i) = select {
             self.select_tab(i);
         }
+        if let Some(i) = rename {
+            self.start_rename(i);
+        }
         if let Some(i) = close {
             self.close_tab(i, ctx);
         }
+    }
+
+    fn start_rename(&mut self, index: usize) {
+        self.renaming = Some(index);
+        self.rename_buf = self.tab_label(index).0;
+        self.rename_focus = true;
+    }
+
+    fn commit_rename(&mut self) {
+        if let Some(i) = self.renaming.take() {
+            let name = self.rename_buf.trim();
+            self.tabs[i].custom_title = (!name.is_empty()).then(|| name.to_string());
+        }
+    }
+
+    /// ⌘K: clear the scrollback and the screen; the shell redraws its prompt at the top.
+    fn clear_focused(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(pane) = self.panes.get_mut(&tab.focused) else { return };
+        pane.term.lock().grid_mut().clear_history();
+        pane.paint.invalidate = true;
+        pane.write(b"\x0c");
     }
 
     fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cell: Vec2, font: &FontId) {
@@ -913,16 +1001,23 @@ impl eframe::App for FlintApp {
         self.handle_text_input(ctx);
 
         if self.sidebar && !self.tabs.is_empty() {
-            egui::SidePanel::left("tabs")
-                .exact_width(SIDEBAR_WIDTH)
-                .resizable(false)
+            let panel = egui::SidePanel::left("tabs")
+                .default_width(self.settings.sidebar_width)
+                .width_range(160.0..=360.0)
+                .resizable(true)
                 .frame(Frame::NONE.fill(pal.sidebar).inner_margin(egui::Margin::symmetric(4, 8)))
                 .show(ctx, |ui| {
                     self.sidebar_ui(ui, ctx);
                 });
+            // Remember the width once the drag ends.
+            let width = panel.response.rect.width();
+            if (width - self.settings.sidebar_width).abs() > 0.5 && !ctx.input(|i| i.pointer.primary_down()) {
+                self.settings.sidebar_width = width;
+                self.settings.save();
+            }
             // A hairline between the sidebar and the terminal.
             let r = ctx.available_rect();
-            let x = r.left() + SIDEBAR_WIDTH;
+            let x = panel.response.rect.right();
             ctx.layer_painter(egui::LayerId::background())
                 .rect_filled(Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(x + 1.0, r.bottom())), 0.0, pal.border);
         }
@@ -971,4 +1066,25 @@ fn themed_visuals(dark: bool, pal: &Palette) -> egui::Visuals {
     v.widgets.hovered.bg_fill = pal.hover;
     v.widgets.active.bg_fill = pal.selected;
     v
+}
+
+/// JetBrains Mono Nerd Font (Mono variant) is the terminal font: every icon is one cell wide.
+/// It is also the fallback for the interface, so icons in labels render too.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "jetbrains-nerd-mono".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .insert(0, "jetbrains-nerd-mono".into());
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("jetbrains-nerd-mono".into());
+    ctx.set_fonts(fonts);
 }

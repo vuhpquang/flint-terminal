@@ -25,6 +25,8 @@ pub struct Settings {
     pub install_id: String,
     /// Version that last ran, to detect an update that was installed.
     pub last_version: String,
+    /// Width of the tab sidebar in points.
+    pub sidebar_width: f32,
 }
 
 impl Default for Settings {
@@ -39,6 +41,7 @@ impl Default for Settings {
             last_checked: 0,
             install_id: uuid::Uuid::new_v4().to_string(),
             last_version: String::new(),
+            sidebar_width: 212.0,
         }
     }
 }
