@@ -152,6 +152,7 @@ pub fn foreground_program(master_fd: i32, shell_pid: u32) -> Option<String> {
 }
 
 /// Short name of a process (at most 16 characters on macOS).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn process_name(pid: u32) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -256,6 +257,8 @@ mod cwd_tests {
         assert_ne!(found, me, "a child of this process should be found");
     }
 
+    // cwd_of reads /proc or libproc; Windows has no such lookup yet.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn cwd_of_reads_this_process_directory() {
         let here = std::env::current_dir().unwrap();
