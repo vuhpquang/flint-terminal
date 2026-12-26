@@ -11,6 +11,10 @@ on:
       tag:
         description: "Tag to build, e.g. v0.1.0"
         required: true
+      installer_check:
+        description: "Also run scripts/install-linux.sh against the newest public release (needs that release to exist)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -112,6 +116,7 @@ jobs:
 
   # The public installer, as a user runs it: the newest release, checksum, install, remove.
   install-script:
+    if: ${{ inputs.installer_check }}
     runs-on: ubuntu-24.04
     steps:
       # The public one-line installer is served from main, so test main's script.
