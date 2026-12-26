@@ -140,6 +140,7 @@ pub struct FlintApp {
     /// When each pane last rang the bell, for the flash.
     bell_flash: HashMap<PaneId, Instant>,
     /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     quit_key_taken: bool,
     /// A press on a tab row (row, where it started), and whether it has become a drag.
     tab_press: Option<(usize, Pos2)>,

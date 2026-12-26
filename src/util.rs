@@ -37,19 +37,17 @@ pub fn iso_now() -> String {
     )
 }
 
-/// Open a web link in the default browser.
+/// Open a web link in the default browser. Only http and https links are passed on: the text
+/// comes from the terminal, so anything else (file:, custom schemes) is refused. Windows is not
+/// supported yet, so there the call does nothing.
 pub fn open_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
+        return;
+    }
     #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("open");
+    let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
-    let mut cmd = std::process::Command::new("xdg-open");
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    };
-    let _ = cmd.arg(url).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 /// Working directory of a process.
@@ -242,6 +240,8 @@ mod native {
 
 #[cfg(test)]
 mod cwd_tests {
+    // shell_of looks for a forked child through libproc, which only exists on macOS.
+    #[cfg(target_os = "macos")]
     #[test]
     fn shell_of_finds_a_forked_child() {
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
