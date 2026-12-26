@@ -1,0 +1,891 @@
+//! The window: tabs, panes, sidebar, settings, updates and usage data.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::Event as TermEvent;
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::Side;
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::TermMode;
+use egui::{
+    Align, Event, FontId, Frame, Id, Key, KeyboardShortcut, Layout as UiLayout, Modifiers, Pos2, Rect,
+    RichText, Sense, Vec2, ViewportCommand,
+};
+use serde_json::json;
+
+use crate::keys::key_bytes;
+use crate::layout::{Layout, PaneId, neighbour};
+use crate::pane::Pane;
+use crate::render;
+use crate::settings::Settings;
+use crate::telemetry::Telemetry;
+use crate::theme::{Palette, ThemeMode};
+use crate::updater::{self, Release};
+use crate::util::{cwd_of, git_branch, now_secs, short_name};
+
+const PAD: f32 = 8.0;
+const SIDEBAR_WIDTH: f32 = 212.0;
+const TAB_ROW: f32 = 46.0;
+const POLL_EVERY: Duration = Duration::from_millis(1500);
+const UPDATE_FIRST: Duration = Duration::from_secs(10);
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+pub struct Tab {
+    pub layout: Layout,
+    pub focused: PaneId,
+    /// The red dot: something happened here while another tab was in front.
+    pub attention: bool,
+}
+
+/// Per-pane facts read off the UI thread: working directory and git branch.
+struct Probe {
+    pane: PaneId,
+    cwd: Option<PathBuf>,
+    branch: Option<String>,
+}
+
+enum UpdateMsg {
+    Checked { manual: bool, result: Result<Option<Release>, String> },
+    Installed(Result<(), String>),
+}
+
+pub struct FlintApp {
+    settings: Settings,
+    pal: Palette,
+    panes: HashMap<PaneId, Pane>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: PaneId,
+    term_tx: Sender<(PaneId, TermEvent)>,
+    term_rx: Receiver<(PaneId, TermEvent)>,
+    probe_tx: Sender<Vec<Probe>>,
+    probe_rx: Receiver<Vec<Probe>>,
+    probe_busy: bool,
+    last_probe: Instant,
+    /// Pane rectangles of each tab, from the last frame (for focus moves).
+    last_rects: HashMap<usize, Vec<(PaneId, Rect)>>,
+    next_auto_check: Instant,
+    branches: HashMap<PaneId, String>,
+    sidebar: bool,
+    settings_open: bool,
+    offer: Option<Release>,
+    update_tx: Sender<UpdateMsg>,
+    update_rx: Receiver<UpdateMsg>,
+    checking: bool,
+    installing: bool,
+    update_status: String,
+    update_error: Option<String>,
+    telemetry: Telemetry,
+    mouse_pane: Option<PaneId>,
+}
+
+impl FlintApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut settings = Settings::load();
+        let (term_tx, term_rx) = mpsc::channel();
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        let mut telemetry = Telemetry::new(&settings.install_id);
+        if !settings.last_version.is_empty() && settings.last_version != version {
+            telemetry.record(
+                settings.share_usage,
+                "app_updated",
+                json!({ "from": settings.last_version, "to": version }),
+            );
+        }
+        telemetry.record(settings.share_usage, "app_launched", json!({}));
+        settings.last_version = version;
+        settings.save();
+
+        let mut app = FlintApp {
+            pal: Palette::new(false),
+            settings,
+            panes: HashMap::new(),
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            term_tx,
+            term_rx,
+            probe_tx,
+            probe_rx,
+            probe_busy: false,
+            last_probe: Instant::now(),
+            last_rects: HashMap::new(),
+            next_auto_check: Instant::now() + UPDATE_FIRST,
+            branches: HashMap::new(),
+            sidebar: true,
+            settings_open: false,
+            offer: None,
+            update_tx,
+            update_rx,
+            checking: false,
+            installing: false,
+            update_status: String::new(),
+            update_error: None,
+            telemetry,
+            mouse_pane: None,
+        };
+        app.new_tab_in(&cc.egui_ctx, None);
+        app
+    }
+
+    fn fresh_id(&mut self) -> PaneId {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn spawn_pane(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
+        let id = self.fresh_id();
+        match Pane::spawn(id, cwd.as_deref(), 80, 24, self.term_tx.clone(), ctx.clone()) {
+            Ok(pane) => {
+                self.panes.insert(id, pane);
+                Some(id)
+            }
+            Err(e) => {
+                eprintln!("flint: could not start a shell: {e}");
+                None
+            }
+        }
+    }
+
+    fn focused_cwd(&self) -> Option<PathBuf> {
+        let tab = self.tabs.get(self.active)?;
+        self.panes.get(&tab.focused)?.cwd.clone()
+    }
+
+    fn new_tab_in(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) {
+        if let Some(id) = self.spawn_pane(ctx, cwd) {
+            self.tabs.push(Tab {
+                layout: Layout::Leaf(id),
+                focused: id,
+                attention: false,
+            });
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    fn feature(&mut self, name: &str) {
+        self.telemetry
+            .record(self.settings.share_usage, "feature_opened", json!({ "feature": name }));
+    }
+
+    fn new_tab(&mut self, ctx: &egui::Context) {
+        let cwd = self.focused_cwd();
+        self.new_tab_in(ctx, cwd);
+        self.feature("new_tab");
+    }
+
+    fn split(&mut self, ctx: &egui::Context, vertical: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let target = tab.focused;
+        let cwd = self.panes.get(&target).and_then(|p| p.cwd.clone());
+        let Some(new) = self.spawn_pane(ctx, cwd) else { return };
+        let tab = &mut self.tabs[self.active];
+        if tab.layout.split(target, new, vertical) {
+            tab.focused = new;
+        } else {
+            self.panes.remove(&new);
+            return;
+        }
+        self.feature(if vertical { "split_right" } else { "split_down" });
+    }
+
+    /// Close the focused pane; closes the tab when it was the last pane.
+    fn close_pane(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let target = tab.focused;
+        let layout = self.tabs[self.active].layout.clone();
+        self.panes.remove(&target);
+        match layout.remove(target) {
+            Some(rest) => {
+                let mut ids = Vec::new();
+                rest.panes(&mut ids);
+                let tab = &mut self.tabs[self.active];
+                tab.focused = ids[0];
+                tab.layout = rest;
+            }
+            None => self.close_tab(self.active, ctx),
+        }
+    }
+
+    fn close_tab(&mut self, index: usize, ctx: &egui::Context) {
+        let tab = self.tabs.remove(index);
+        let mut ids = Vec::new();
+        tab.layout.panes(&mut ids);
+        for id in ids {
+            self.panes.remove(&id);
+        }
+        if self.tabs.is_empty() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if self.active >= self.tabs.len() || index < self.active {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.tabs[self.active].attention = false;
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+            self.tabs[index].attention = false;
+        }
+    }
+
+    fn drain_terminal_events(&mut self, ctx: &egui::Context) {
+        while let Ok((id, event)) = self.term_rx.try_recv() {
+            let tab_index = self.tabs.iter().position(|t| {
+                let mut ids = Vec::new();
+                t.layout.panes(&mut ids);
+                ids.contains(&id)
+            });
+            match event {
+                TermEvent::Title(t) => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.title = Some(t);
+                    }
+                }
+                TermEvent::ResetTitle => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.title = None;
+                    }
+                }
+                TermEvent::PtyWrite(s) => {
+                    if let Some(p) = self.panes.get(&id) {
+                        p.write(s.as_bytes());
+                    }
+                }
+                TermEvent::ClipboardStore(_, s) => ctx.copy_text(s),
+                TermEvent::Bell => self.mark_attention(tab_index),
+                TermEvent::ChildExit(_) | TermEvent::Exit => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.exited = true;
+                    }
+                    self.mark_attention(tab_index);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn mark_attention(&mut self, tab_index: Option<usize>) {
+        if let Some(i) = tab_index {
+            if i != self.active {
+                self.tabs[i].attention = true;
+            }
+        }
+    }
+
+    fn poll_probes(&mut self, ctx: &egui::Context) {
+        while let Ok(probes) = self.probe_rx.try_recv() {
+            self.probe_busy = false;
+            for p in probes {
+                if let Some(pane) = self.panes.get_mut(&p.pane) {
+                    pane.cwd = p.cwd;
+                }
+                match p.branch {
+                    Some(b) => {
+                        self.branches.insert(p.pane, b);
+                    }
+                    None => {
+                        self.branches.remove(&p.pane);
+                    }
+                }
+            }
+        }
+        if !self.probe_busy && self.last_probe.elapsed() >= POLL_EVERY {
+            self.last_probe = Instant::now();
+            self.probe_busy = true;
+            let input: Vec<(PaneId, u32)> = self.panes.values().map(|p| (p.id, p.pid)).collect();
+            let tx = self.probe_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let probes = input
+                    .into_iter()
+                    .map(|(pane, pid)| {
+                        let cwd = cwd_of(pid);
+                        let branch = cwd.as_deref().and_then(git_branch);
+                        Probe { pane, cwd, branch }
+                    })
+                    .collect();
+                let _ = tx.send(probes);
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(POLL_EVERY);
+    }
+
+    fn tab_label(&self, index: usize) -> (String, Option<String>) {
+        let tab = &self.tabs[index];
+        let pane = self.panes.get(&tab.focused);
+        let title = pane
+            .and_then(|p| p.cwd.as_deref().map(short_name))
+            .or_else(|| pane.and_then(|p| p.title.clone()))
+            .unwrap_or_else(|| "shell".into());
+        (title, self.branches.get(&tab.focused).cloned())
+    }
+
+    // Updates
+
+    fn start_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        if manual {
+            self.update_status = "Checking…".into();
+            self.update_error = None;
+        }
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_latest();
+            let _ = tx.send(UpdateMsg::Checked { manual, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.update_rx.try_recv() {
+            match msg {
+                UpdateMsg::Checked { manual, result } => {
+                    self.checking = false;
+                    self.settings.last_checked = now_secs();
+                    self.settings.save();
+                    match result {
+                        Ok(Some(rel)) => {
+                            let snoozed = now_secs() < self.settings.snoozed_until;
+                            let skipped = self.settings.skipped_version.as_deref() == Some(rel.version.as_str());
+                            if manual {
+                                self.update_status = format!("Flint {} is available", rel.version);
+                                self.offer = Some(rel);
+                            } else if !snoozed && !skipped && self.settings.check_updates {
+                                self.offer = Some(rel);
+                            }
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.update_status = format!("Flint {} is up to date", env!("CARGO_PKG_VERSION"));
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_status = String::new();
+                                self.update_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                UpdateMsg::Installed(Ok(())) => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                UpdateMsg::Installed(Err(e)) => {
+                    self.installing = false;
+                    self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.clone() }));
+                    self.update_error = Some(e);
+                }
+            }
+        }
+        // Automatic checks: 10 s after launch, then every 6 h, only while enabled.
+        if self.settings.check_updates && !self.checking && Instant::now() >= self.next_auto_check {
+            self.next_auto_check = Instant::now() + UPDATE_EVERY;
+            self.start_check(ctx, false);
+        }
+        ctx.request_repaint_after(UPDATE_FIRST);
+    }
+
+    fn install_offer(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.offer.clone() else { return };
+        self.installing = true;
+        self.update_error = None;
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Installed(updater::install(&rel)));
+            ctx.request_repaint();
+        });
+    }
+
+    // Input
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let cmd = Modifiers::COMMAND;
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let cmd_alt = Modifiers::COMMAND | Modifiers::ALT;
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let sc = |m, k| KeyboardShortcut::new(m, k);
+
+        let consume = |ctx: &egui::Context, s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
+
+        if consume(ctx, sc(cmd, Key::T)) {
+            self.new_tab(ctx);
+        }
+        if consume(ctx, sc(cmd, Key::W)) {
+            self.close_pane(ctx);
+        }
+        if consume(ctx, sc(cmd, Key::D)) {
+            self.split(ctx, true);
+        }
+        if consume(ctx, sc(cmd_shift, Key::D)) {
+            self.split(ctx, false);
+        }
+        if consume(ctx, sc(cmd, Key::E)) {
+            self.sidebar = !self.sidebar;
+            self.feature("sidebar");
+        }
+        if consume(ctx, sc(cmd, Key::Comma)) {
+            self.settings_open = true;
+            self.feature("settings");
+        }
+        if consume(ctx, sc(cmd, Key::J)) {
+            let n = self.tabs.len();
+            if let Some(i) = (1..=n).map(|k| (self.active + k) % n).find(|&i| self.tabs[i].attention) {
+                self.select_tab(i);
+            }
+        }
+        if consume(ctx, sc(ctrl, Key::Tab)) && !self.tabs.is_empty() {
+            self.select_tab((self.active + 1) % self.tabs.len());
+        }
+        if consume(ctx, sc(ctrl_shift, Key::Tab)) && !self.tabs.is_empty() {
+            let n = self.tabs.len();
+            self.select_tab((self.active + n - 1) % n);
+        }
+        for (i, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9]
+            .into_iter()
+            .enumerate()
+        {
+            if consume(ctx, sc(cmd, key)) {
+                self.select_tab(i);
+            }
+        }
+        for (key, dx, dy) in [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)] {
+            if consume(ctx, sc(cmd_alt, key)) {
+                self.move_focus(dx, dy);
+            }
+        }
+    }
+
+    fn move_focus(&mut self, dx: f32, dy: f32) {
+        // Layout rects are recomputed while painting; reuse the last frame's answer.
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let rects = self.last_rects.get(&self.active).cloned().unwrap_or_default();
+        if let Some(next) = neighbour(&rects, tab.focused, dx, dy) {
+            self.tabs[self.active].focused = next;
+        }
+    }
+
+    fn handle_text_input(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let focused = tab.focused;
+        let Some(pane) = self.panes.get(&focused) else { return };
+        let app_cursor = pane.term.lock().mode().contains(TermMode::APP_CURSOR);
+        for event in events {
+            match event {
+                Event::Key { key, pressed: true, modifiers, .. } if !modifiers.command => {
+                    if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
+                        pane.write(&bytes);
+                    }
+                }
+                Event::Text(text) => pane.write(text.as_bytes()),
+                Event::Paste(text) => {
+                    let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+                    if bracketed {
+                        pane.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+                    } else {
+                        pane.write(text.as_bytes());
+                    }
+                }
+                Event::Copy => {
+                    let text = pane.term.lock().selection_to_string();
+                    if let Some(text) = text {
+                        ctx.copy_text(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Painting
+
+    fn sidebar_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = self.pal;
+        let mut select = None;
+        let mut close = None;
+        ui.add_space(6.0);
+        for i in 0..self.tabs.len() {
+            let (title, branch) = self.tab_label(i);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click());
+            let hovered = resp.hovered();
+            let active = i == self.active;
+            let painter = ui.painter();
+            if active {
+                painter.rect_filled(rect.shrink2(Vec2::new(6.0, 1.0)), 6.0, pal.selected);
+                painter.rect_filled(
+                    Rect::from_min_size(rect.left_top() + Vec2::new(6.0, 10.0), Vec2::new(2.0, TAB_ROW - 20.0)),
+                    1.0,
+                    pal.accent,
+                );
+            } else if hovered {
+                painter.rect_filled(rect.shrink2(Vec2::new(6.0, 1.0)), 6.0, pal.hover);
+            }
+            let text_x = rect.left() + 16.0;
+            painter.text(
+                Pos2::new(text_x, rect.top() + 9.0),
+                egui::Align2::LEFT_TOP,
+                &title,
+                FontId::proportional(13.0),
+                pal.text,
+            );
+            if let Some(b) = branch {
+                painter.text(
+                    Pos2::new(text_x, rect.top() + 27.0),
+                    egui::Align2::LEFT_TOP,
+                    &b,
+                    FontId::monospace(11.0),
+                    pal.muted,
+                );
+            }
+            if self.tabs[i].attention {
+                painter.circle_filled(Pos2::new(rect.right() - 18.0, rect.center().y), 4.0, pal.attention);
+            } else if hovered {
+                let x_rect = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0));
+                let x_resp = ui.interact(x_rect, Id::new(("close", i)), Sense::click());
+                painter.text(
+                    x_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(15.0),
+                    if x_resp.hovered() { pal.text } else { pal.muted },
+                );
+                if x_resp.clicked() {
+                    close = Some(i);
+                }
+            }
+            if resp.clicked() && close.is_none() {
+                select = Some(i);
+            }
+        }
+        if let Some(i) = select {
+            self.select_tab(i);
+        }
+        if let Some(i) = close {
+            self.close_tab(i, ctx);
+        }
+
+        // Footer
+        ui.with_layout(UiLayout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if ui.add(egui::Button::new(RichText::new("New tab  ⌘T").color(pal.muted).size(12.0)).frame(false)).clicked() {
+                    self.new_tab(ctx);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if ui.add(egui::Button::new(RichText::new("Settings  ⌘,").color(pal.muted).size(12.0)).frame(false)).clicked() {
+                    self.settings_open = true;
+                    self.feature("settings");
+                }
+            });
+        });
+    }
+
+    fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cell: Vec2, font: &FontId) {
+        let pal = self.pal;
+        let Some(tab_index) = (!self.tabs.is_empty()).then_some(self.active) else { return };
+        let full = ui.available_rect_before_wrap();
+        let area = full.shrink(PAD);
+        let tab_layout = self.tabs[tab_index].layout.clone();
+        let focused = self.tabs[tab_index].focused;
+
+        let mut rects = Vec::new();
+        tab_layout.rects(area, &mut rects);
+        self.last_rects.insert(tab_index, rects.clone());
+
+        let painter = ui.painter_at(full);
+        painter.rect_filled(full, 0.0, pal.bg);
+        let mut dividers = Vec::new();
+        tab_layout.dividers(area, &mut dividers);
+        render::draw_dividers(&painter, &dividers, &pal);
+
+        for (id, rect) in &rects {
+            let (cols, rows) = render::grid_fit(*rect, cell);
+            if let Some(pane) = self.panes.get_mut(id) {
+                pane.resize(cols, rows, (cell.x, cell.y));
+            }
+        }
+
+        for (id, rect) in &rects {
+            let is_focused = *id == focused;
+            if let Some(pane) = self.panes.get(id) {
+                render::draw_pane(&painter, pane, *rect, is_focused && ui.ctx().memory(|m| m.focused().is_none()), &pal, font, cell);
+            }
+            if rects.len() > 1 && is_focused {
+                render::focus_ring(&painter, *rect, &pal);
+            }
+            let resp = ui.interact(*rect, Id::new(("pane", *id)), Sense::click_and_drag());
+            let Some(pane) = self.panes.get(id) else { continue };
+            if resp.clicked() || resp.drag_started() {
+                self.tabs[tab_index].focused = *id;
+            }
+            let pointer = resp.interact_pointer_pos();
+            if resp.drag_started() {
+                if let Some(pos) = pointer {
+                    let mut term = pane.term.lock();
+                    let offset = term.grid().display_offset();
+                    let point = render::grid_point(pos, *rect, cell, pane.cols, pane.rows, offset);
+                    term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+                    self.mouse_pane = Some(*id);
+                }
+            } else if resp.dragged() && self.mouse_pane == Some(*id) {
+                if let Some(pos) = pointer {
+                    let mut term = pane.term.lock();
+                    let offset = term.grid().display_offset();
+                    let point = render::grid_point(pos, *rect, cell, pane.cols, pane.rows, offset);
+                    if let Some(sel) = term.selection.as_mut() {
+                        sel.update(point, Side::Right);
+                    }
+                }
+            }
+            if resp.clicked() {
+                pane.term.lock().selection = None;
+            }
+            if resp.hovered() {
+                let delta = ctx.input(|i| i.raw_scroll_delta.y);
+                let lines = (delta / cell.y).round() as i32;
+                if lines != 0 {
+                    pane.term.lock().scroll_display(Scroll::Delta(lines));
+                }
+            }
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.mouse_pane = None;
+        }
+        ui.allocate_rect(full, Sense::hover());
+    }
+
+    fn settings_ui(&mut self, ctx: &egui::Context) {
+        let mut open = self.settings_open;
+        let mut changed = false;
+        let mut check_now = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                let pal = self.pal;
+                section(ui, &pal, "Appearance");
+                ui.horizontal(|ui| {
+                    ui.label("Theme");
+                    for (mode, label) in [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")] {
+                        if ui.selectable_value(&mut self.settings.theme, mode, label).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Font size");
+                    if ui.add(egui::Slider::new(&mut self.settings.font_size, 10.0..=20.0).step_by(1.0).suffix(" pt")).changed() {
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                section(ui, &pal, "Updates");
+                let mut auto = self.settings.check_updates;
+                if ui.checkbox(&mut auto, "Check for updates automatically").changed() {
+                    self.settings.check_updates = auto;
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    let label = if self.checking { "Checking…" } else { "Check for Updates" };
+                    if ui.add_enabled(!self.checking, egui::Button::new(label)).clicked() {
+                        check_now = true;
+                    }
+                    if !self.update_status.is_empty() {
+                        ui.label(RichText::new(&self.update_status).color(pal.muted));
+                    }
+                });
+                if let Some(err) = &self.update_error {
+                    ui.label(RichText::new(err).color(pal.attention).size(12.0));
+                }
+                if self.settings.last_checked > 0 {
+                    ui.label(RichText::new(format!("Last checked {}", ago(self.settings.last_checked))).color(pal.muted).size(12.0));
+                }
+
+                ui.add_space(10.0);
+                section(ui, &pal, "Privacy");
+                if ui.checkbox(&mut self.settings.share_usage, "Share anonymous usage data").changed() {
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Launches, updates and the features you open, sent to the developer's own analytics. \
+                         Never commands, folders or terminal output.",
+                    )
+                    .color(pal.muted)
+                    .size(12.0),
+                );
+            });
+        self.settings_open = open;
+        if changed {
+            self.settings.save();
+        }
+        if check_now {
+            self.feature("check_updates");
+            self.start_check(ctx, true);
+        }
+    }
+
+    fn update_offer_ui(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.offer.clone() else { return };
+        let pal = self.pal;
+        let mut action = None;
+        egui::Window::new(format!("Flint {} is available", rel.version))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!("You have {}. Install the new version now?", env!("CARGO_PKG_VERSION")));
+                if !rel.notes.trim().is_empty() {
+                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        ui.label(RichText::new(rel.notes.trim()).color(pal.muted).size(12.0));
+                    });
+                }
+                if let Some(err) = &self.update_error {
+                    ui.label(RichText::new(err).color(pal.attention).size(12.0));
+                }
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!self.installing, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(egui::Button::new(if self.installing { "Installing…" } else { "Install Update" })).clicked() {
+                            action = Some("install");
+                        }
+                        if ui.button("Remind Me Tomorrow").clicked() {
+                            action = Some("snooze");
+                        }
+                        if ui.button("Skip This Version").clicked() {
+                            action = Some("skip_version");
+                        }
+                        if ui.button("Skip All Updates").clicked() {
+                            action = Some("skip_all");
+                        }
+                    });
+                });
+                ui.label(RichText::new("Skip All stops automatic checks. Check for Updates still works.").color(pal.muted).size(11.0));
+            });
+        match action {
+            Some("install") => self.install_offer(ctx),
+            Some("snooze") => {
+                self.settings.snoozed_until = now_secs() + 86_400;
+                self.offer = None;
+                self.settings.save();
+            }
+            Some("skip_version") => {
+                self.settings.skipped_version = Some(rel.version.clone());
+                self.offer = None;
+                self.settings.save();
+            }
+            Some("skip_all") => {
+                self.settings.check_updates = false;
+                self.offer = None;
+                self.settings.save();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn section(ui: &mut egui::Ui, pal: &Palette, title: &str) {
+    ui.label(RichText::new(title).strong().color(pal.muted).size(11.0));
+    ui.add_space(2.0);
+}
+
+fn ago(ts: i64) -> String {
+    let d = (now_secs() - ts).max(0);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+impl eframe::App for FlintApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let system_dark = ctx.system_theme() != Some(egui::Theme::Light);
+        let dark = self.settings.theme.is_dark(system_dark);
+        if dark != self.pal.dark {
+            self.pal = Palette::new(dark);
+        }
+        let pal = self.pal;
+        let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        visuals.panel_fill = pal.bg;
+        visuals.window_fill = pal.bg;
+        visuals.override_text_color = Some(pal.text);
+        visuals.selection.bg_fill = pal.selection;
+        visuals.widgets.hovered.bg_fill = pal.hover;
+        visuals.widgets.active.bg_fill = pal.selected;
+        ctx.set_visuals(visuals);
+
+        let font = FontId::monospace(self.settings.font_size);
+        let cell = render::cell_size(ctx, &font);
+
+        self.drain_terminal_events(ctx);
+        self.poll_probes(ctx);
+        self.poll_updates(ctx);
+        self.handle_shortcuts(ctx);
+        self.handle_text_input(ctx);
+
+        if self.sidebar && !self.tabs.is_empty() {
+            egui::SidePanel::left("tabs")
+                .exact_width(SIDEBAR_WIDTH)
+                .resizable(false)
+                .frame(Frame::NONE.fill(pal.sidebar).inner_margin(egui::Margin::symmetric(4, 8)))
+                .show(ctx, |ui| {
+                    self.sidebar_ui(ui, ctx);
+                });
+            // A hairline between the sidebar and the terminal.
+            let r = ctx.available_rect();
+            let x = r.left() + SIDEBAR_WIDTH;
+            ctx.layer_painter(egui::LayerId::background())
+                .rect_filled(Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(x + 1.0, r.bottom())), 0.0, pal.border);
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(pal.bg))
+            .show(ctx, |ui| {
+                if self.tabs.is_empty() {
+                    return;
+                }
+                self.central_ui(ui, ctx, cell, &font);
+            });
+
+        self.settings_ui(ctx);
+        self.update_offer_ui(ctx);
+
+        if !self.tabs.is_empty() {
+            let (title, _) = self.tab_label(self.active);
+            ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Flint")));
+        }
+
+        self.telemetry.maybe_flush(false);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.telemetry.maybe_flush(true);
+    }
+}

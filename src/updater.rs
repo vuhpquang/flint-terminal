@@ -1,0 +1,164 @@
+//! Update checks against GitHub Releases, and installing a downloaded release.
+//!
+//! A release has the asset `Flint-X.Y.Z.zip` holding `Flint.app`, tagged `vX.Y.Z`
+//! and marked Latest. The download is verified (bundle id, code signature) before the
+//! running copy is replaced.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+pub const REPO: &str = "vuhpquang/flint-terminal";
+pub const BUNDLE_ID: &str = "com.vuhpquang.flint";
+
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub version: String,
+    pub notes: String,
+    pub asset_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: String,
+    assets: Vec<ApiAsset>,
+}
+
+#[derive(Deserialize)]
+struct ApiAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// The newest release if it is newer than this build, otherwise `None`.
+pub fn check_latest() -> Result<Option<Release>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let mut req = ureq::get(&url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "Flint");
+    if let Ok(token) = std::env::var("FLINT_GITHUB_TOKEN") {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let api: ApiRelease = req
+        .call()
+        .map_err(|e| format!("Could not reach GitHub ({e})"))?
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("Unexpected answer from GitHub ({e})"))?;
+
+    let version = api.tag_name.trim_start_matches('v').to_string();
+    let latest = semver::Version::parse(&version).map_err(|e| e.to_string())?;
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+    if latest <= current {
+        return Ok(None);
+    }
+    let asset = api
+        .assets
+        .iter()
+        .find(|a| a.name.starts_with("Flint") && a.name.ends_with(".zip"))
+        .ok_or("The release has no Flint zip")?;
+    Ok(Some(Release {
+        version,
+        notes: api.body,
+        asset_url: asset.browser_download_url.clone(),
+    }))
+}
+
+/// Download, verify and stage the release, then swap it in once this process exits.
+/// Returns after the swap is scheduled; the caller should quit.
+pub fn install(release: &Release) -> Result<(), String> {
+    let work = std::env::temp_dir().join(format!("flint-update-{}", release.version));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let zip = work.join("update.zip");
+
+    let mut req = ureq::get(&release.asset_url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .header("User-Agent", "Flint");
+    if let Ok(token) = std::env::var("FLINT_GITHUB_TOKEN") {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let mut body = req.call().map_err(|e| format!("Download failed ({e})"))?;
+    let bytes = body
+        .body_mut()
+        .with_config()
+        .limit(512 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("Download failed ({e})"))?;
+    std::fs::write(&zip, bytes).map_err(|e| e.to_string())?;
+
+    // ditto keeps the signature and the executable bit; the zip crate would not.
+    run("ditto", &["-x", "-k", path_str(&zip), path_str(&work)])?;
+    let new_app = work.join("Flint.app");
+    if !new_app.is_dir() {
+        return Err("The download has no Flint.app".into());
+    }
+    let id = run_output("plutil", &["-extract", "CFBundleIdentifier", "raw", path_str(&new_app.join("Contents/Info.plist"))])?;
+    if id.trim() != BUNDLE_ID {
+        return Err("The download is not Flint".into());
+    }
+    run("codesign", &["--verify", "--deep", "--strict", path_str(&new_app)])
+        .map_err(|e| format!("Signature check failed ({e})"))?;
+
+    let current = current_app_bundle().ok_or("Flint is not running from an .app bundle")?;
+    schedule_swap(&current, &new_app)
+}
+
+/// `Flint.app` that contains the running executable.
+fn current_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .map(Path::to_path_buf)
+}
+
+/// A helper shell waits for this process to exit, swaps the bundle and reopens it.
+fn schedule_swap(current: &Path, new_app: &Path) -> Result<(), String> {
+    let script = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+rm -rf "$2" && mv "$3" "$2" && open "$2""#;
+    Command::new("/bin/sh")
+        .args(["-c", script, "flint-update", &std::process::id().to_string(), path_str(current), path_str(new_app)])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().unwrap_or_default()
+}
+
+fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(cmd).args(args).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+fn run_output(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(cmd).args(args).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundle_id_is_stable() {
+        // Changing this would stop installed copies from accepting the update.
+        assert_eq!(super::BUNDLE_ID, "com.vuhpquang.flint");
+    }
+}

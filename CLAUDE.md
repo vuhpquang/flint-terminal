@@ -1,0 +1,60 @@
+# Flint Terminal — notes for Claude
+
+A minimal, fast terminal app for macOS (first), Linux (Ubuntu) and Windows. A vertical tab sidebar,
+split panes, and a red dot for tabs that need attention. Built for running Claude Code and simple
+shells. Repo `vuhpquang/flint-terminal` (private), branch `main` (= release branch). Bundle id
+`com.vuhpquang.flint`. The hub is `software-team`; this repo is a submodule of it.
+
+Decisions: `docs/` is not used yet. The UI was settled on a Claude artifact (hub rule `design.md`).
+Features deliberately left out of v0.1: workspaces, pinned tabs, tab search, SuperNode, Process
+Monitor, Agent Monitor. Do not add them without the owner asking.
+
+## Stack
+Rust 2024, `eframe`/`egui` 0.33 (UI, one GPU-backed window), `alacritty_terminal` 0.25 (VT parser and
+grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
+
+## Commands
+- `cargo run` — run the debug build.
+- `cargo test` — unit tests (layout, keys, time, git branch, bundle id).
+- `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, ad-hoc signed.
+- Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
+- Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office).
+
+## Layout
+- `src/main.rs` — window setup.
+- `src/app.rs` — `FlintApp`: tabs, shortcuts, sidebar, settings window, update offer, usage events.
+- `src/pane.rs` — one terminal: shell on a PTY, events forwarded to the UI thread.
+- `src/layout.rs` — split tree of a tab (pure, unit-tested).
+- `src/render.rs` — paints the cell grid; text in runs of same-style cells.
+- `src/keys.rs` — egui key → terminal bytes (pure, unit-tested).
+- `src/theme.rs` — the two palettes (light, dark) and the ANSI colours.
+- `src/settings.rs` — JSON settings in the config folder (`~/Library/Application Support/Flint`).
+- `src/updater.rs` — GitHub Releases check, download, verify, swap.
+- `src/telemetry.rs` — Pulse events, queued, sent at most once a minute.
+- `src/util.rs` — time, a shell's working directory, git branch.
+
+## Rules that keep it working
+- The tab sidebar's red dot comes from the terminal Bell and from a process that ended while its tab
+  was not in front. Nothing else.
+- Update prompts: a background check respects "Remind Me Tomorrow" (24 h), "Skip This Version" and
+  "Skip All Updates" (which turns automatic checks off). A manual "Check for Updates" always shows
+  the newest release, even a skipped one.
+- Usage data: `Settings.share_usage` gates every event. Never put a path, a command, a file name or
+  terminal output in an event. The source `flint-terminal` must exist in `projects/pulse/src/sources.ts`
+  and be deployed before a release ships, or every event gets a 400.
+- The release asset is `Flint-X.Y.Z.zip` holding `Flint.app`, on a `vX.Y.Z` tag marked Latest.
+
+## Gotchas
+- The repo is private: the updater needs `FLINT_GITHUB_TOKEN` in the environment to reach
+  `releases/latest`. Without it, the check says GitHub could not be reached.
+- The app is ad-hoc signed (not notarized). The first launch from `/Applications` needs right-click → Open.
+- Shell working directories are read with `lsof` on macOS (`/proc/<pid>/cwd` on Linux) every 1.5 s.
+  Fine for a few tabs; replace with libproc if it shows up in a profile.
+- `Pane::drop` sends `Msg::Shutdown`, which closes the PTY and sends SIGHUP to the shell.
+- Don't kill processes by pattern (`pkill -f`, `killall`): stop the PID you started.
+
+## Releasing
+`scripts/release.sh X.Y.Z notes.md`: bumps `Cargo.toml`, runs the tests, bundles, zips, commits
+`release: vX.Y.Z`, tags, pushes, and creates the GitHub release. Then bump the hub pointer
+(`chore: bump flint-terminal submodule (Flint X.Y.Z)`). Then `./deploy.sh` in `projects/pulse` if the
+Pulse source was added for this release.

@@ -1,0 +1,142 @@
+//! One terminal: a shell on a PTY, parsed by alacritty's terminal core.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::Config;
+use alacritty_terminal::{Term, tty};
+
+use crate::layout::PaneId;
+
+/// Forwards terminal events to the UI thread, tagged with the pane id.
+#[derive(Clone)]
+pub struct Listener {
+    pub id: PaneId,
+    pub tx: Sender<(PaneId, Event)>,
+    pub ctx: egui::Context,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let _ = self.tx.send((self.id, event));
+        self.ctx.request_repaint();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Dims {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Dimensions for Dims {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub struct Pane {
+    pub id: PaneId,
+    pub term: Arc<FairMutex<Term<Listener>>>,
+    notifier: Notifier,
+    /// Shell process id, used to read its working directory.
+    pub pid: u32,
+    pub cols: usize,
+    pub rows: usize,
+    /// Last title the program set (OSC 0/2), if any.
+    pub title: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub exited: bool,
+}
+
+impl Pane {
+    pub fn spawn(
+        id: PaneId,
+        cwd: Option<&Path>,
+        cols: usize,
+        rows: usize,
+        tx: Sender<(PaneId, Event)>,
+        ctx: egui::Context,
+    ) -> io::Result<Pane> {
+        let listener = Listener { id, tx, ctx };
+        let term = Term::new(
+            Config {
+                scrolling_history: 10_000,
+                ..Config::default()
+            },
+            &Dims { cols, rows },
+            listener.clone(),
+        );
+        let window_size = WindowSize {
+            num_lines: rows as u16,
+            num_cols: cols as u16,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let options = tty::Options {
+            working_directory: cwd.map(Path::to_path_buf),
+            drain_on_exit: true,
+            env: HashMap::from([("COLORTERM".to_string(), "truecolor".to_string())]),
+            ..Default::default()
+        };
+        let pty = tty::new(&options, window_size, id)?;
+        let pid = pty.child().id();
+        let term = Arc::new(FairMutex::new(term));
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let notifier = Notifier(event_loop.channel());
+        let _ = event_loop.spawn();
+        Ok(Pane {
+            id,
+            term,
+            notifier,
+            pid,
+            cols,
+            rows,
+            title: None,
+            cwd: cwd.map(Path::to_path_buf),
+            exited: false,
+        })
+    }
+
+    pub fn write(&self, bytes: &[u8]) {
+        if !self.exited && !bytes.is_empty() {
+            let _ = self.notifier.0.send(Msg::Input(std::borrow::Cow::Owned(bytes.to_vec())));
+        }
+    }
+
+    /// Resize the grid and the PTY, if the size changed.
+    pub fn resize(&mut self, cols: usize, rows: usize, cell: (f32, f32)) {
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.term.lock().resize(Dims { cols, rows });
+        let _ = self.notifier.0.send(Msg::Resize(WindowSize {
+            num_lines: rows as u16,
+            num_cols: cols as u16,
+            cell_width: cell.0 as u16,
+            cell_height: cell.1 as u16,
+        }));
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        // Stops the PTY loop; the shell gets SIGHUP.
+        let _ = self.notifier.0.send(Msg::Shutdown);
+    }
+}
