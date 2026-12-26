@@ -114,9 +114,8 @@ jobs:
   install-script:
     runs-on: ubuntu-24.04
     steps:
+      # The public one-line installer is served from main, so test main's script.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
 
       - name: Install with scripts/install-linux.sh
         run: |
