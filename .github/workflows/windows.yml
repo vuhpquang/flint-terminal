@@ -1,0 +1,72 @@
+name: Windows build
+
+# Builds Flint for Windows (x86_64) and packs flint-<version>-windows-x86_64.zip (+ .sha256).
+# Started by hand on a tag: gh workflow run windows.yml -f tag=vX.Y.Z
+# scripts/release-windows.sh attaches the files to the GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        shell: bash
+        run: cargo test --locked --quiet
+
+      - name: Build release
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: Pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $name = "flint-$version-windows-x86_64"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item target/release/flint.exe "$dir/flint.exe"
+          Copy-Item README.md "$dir/README.md"
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
+          # Same format as sha256sum, so the installer checks it the same way on every platform.
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content -NoNewline -Encoding ascii "dist/$name.zip.sha256"
+          Add-Content -Path $env:GITHUB_ENV -Value "NAME=$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-windows
+          path: |
+            dist/${{ env.NAME }}.zip
+            dist/${{ env.NAME }}.zip.sha256
+          if-no-files-found: error
+
+  # The installer script, as a user runs it, against the newest published release (checks the parser only
+  # until a Windows release exists). It is served from main, so main's script is tested.
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse the installer
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install-windows.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+          Write-Host "install-windows.ps1 parses"

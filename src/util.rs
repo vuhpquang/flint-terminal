@@ -48,6 +48,9 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    // rundll32 opens the URL with the default browser; no shell (cmd.exe) reads the text.
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
 }
 
 /// Working directory of a process.
@@ -131,7 +134,7 @@ mod tests {
 
 /// Name of the process group leader in the terminal's foreground, read straight from the
 /// PTY master. `None` when the shell itself is in front or it cannot be read.
-pub fn foreground_program(master_fd: std::os::fd::RawFd, shell_pid: u32) -> Option<String> {
+pub fn foreground_program(master_fd: i32, shell_pid: u32) -> Option<String> {
     #[cfg(unix)]
     {
         // SAFETY: tcgetpgrp only reads the terminal's foreground group; a stale fd just fails.

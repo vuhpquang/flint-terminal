@@ -1,5 +1,8 @@
 //! Flint: a small, fast terminal with a vertical tab sidebar.
 
+// A GUI app on Windows: no console window next to it (release builds only, so panics still print).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod fonts;
 mod keys;

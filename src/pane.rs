@@ -88,7 +88,8 @@ pub struct Pane {
     /// Name of the program running in the foreground, if it is not the shell.
     pub program: Option<String>,
     /// Raw fd of the PTY master, to ask which process group is in the foreground.
-    pub master_fd: std::os::fd::RawFd,
+    /// The PTY master's fd, read by the foreground probe (-1 where there is none).
+    pub master_fd: i32,
     /// Cached rows of the grid, see `render::PaintCache`.
     pub paint: PaintCache,
     /// Whether the pane is on screen (its tab is the active one); see `Listener`.
@@ -139,7 +140,10 @@ impl Pane {
         };
         let pty = tty::new(&options, window_size, id)?;
         let pid = pty.child().id();
+        #[cfg(unix)]
         let master_fd = std::os::fd::AsRawFd::as_raw_fd(pty.file());
+        #[cfg(not(unix))]
+        let master_fd = -1;
         let term = Arc::new(FairMutex::new(term));
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let notifier = Notifier(event_loop.channel());

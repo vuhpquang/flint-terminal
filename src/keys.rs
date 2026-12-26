@@ -12,7 +12,9 @@ pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>>
             _ => {}
         }
     }
-    if mods.command {
+    // macOS: Command edits the line, as Terminal.app does. Elsewhere Ctrl is a control key
+    // (Ctrl+C, Ctrl+D, Ctrl+R…) and goes to the control-byte path below.
+    if cfg!(target_os = "macos") && mods.command {
         return match key {
             Key::Backspace => Some(vec![0x15]), // kill the line before the cursor
             Key::ArrowLeft => Some(vec![0x01]), // start of line
@@ -41,7 +43,8 @@ pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>>
         Key::Delete => b"\x1b[3~",
         Key::Insert => b"\x1b[2~",
         _ => {
-            if mods.ctrl {
+            // Ctrl+V is paste (egui sends Event::Paste for it, not a key), so it is not a control byte here.
+            if mods.ctrl && !(key == Key::V && !cfg!(target_os = "macos")) {
                 return control_byte(key).map(|b| vec![b]);
             }
             return None;
@@ -73,9 +76,23 @@ mod tests {
     fn option_and_command_editing_keys() {
         assert_eq!(key_bytes(Key::Backspace, Modifiers::ALT, false).unwrap(), b"\x1b\x7f");
         assert_eq!(key_bytes(Key::ArrowLeft, Modifiers::ALT, false).unwrap(), b"\x1bb");
-        assert_eq!(key_bytes(Key::Backspace, Modifiers::COMMAND, false).unwrap(), vec![0x15]);
-        assert_eq!(key_bytes(Key::ArrowRight, Modifiers::COMMAND, false).unwrap(), vec![0x05]);
-        assert!(key_bytes(Key::A, Modifiers::COMMAND, false).is_none());
+        if cfg!(target_os = "macos") {
+            assert_eq!(key_bytes(Key::Backspace, Modifiers::COMMAND, false).unwrap(), vec![0x15]);
+            assert_eq!(key_bytes(Key::ArrowRight, Modifiers::COMMAND, false).unwrap(), vec![0x05]);
+            assert!(key_bytes(Key::A, Modifiers::COMMAND, false).is_none());
+        }
+    }
+
+    #[test]
+    fn elsewhere_ctrl_letters_reach_the_shell() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        // Command is Ctrl here: these must still go to the shell as control bytes.
+        assert_eq!(key_bytes(Key::D, Modifiers::COMMAND, false).unwrap(), vec![4]);
+        assert_eq!(key_bytes(Key::R, Modifiers::COMMAND, false).unwrap(), vec![18]);
+        // Ctrl+V is paste (Event::Paste), not a byte.
+        assert!(key_bytes(Key::V, Modifiers::COMMAND, false).is_none());
     }
 
     #[test]

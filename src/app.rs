@@ -680,7 +680,7 @@ impl FlintApp {
             self.last_probe = Instant::now();
             self.probe_busy = true;
             // (pane, shell pid, PTY master fd): all read in the background, no process is spawned.
-            let input: Vec<(PaneId, u32, std::os::fd::RawFd)> =
+            let input: Vec<(PaneId, u32, i32)> =
                 self.panes.values().map(|p| (p.id, p.pid, p.master_fd)).collect();
             let tx = self.probe_tx.clone();
             let ctx = ctx.clone();
@@ -822,9 +822,16 @@ impl FlintApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let cmd = Modifiers::COMMAND;
-        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        let cmd_alt = Modifiers::COMMAND | Modifiers::ALT;
+        // macOS: ⌘ and ⌘⇧/⌘⌥. Elsewhere ⌘ would be Ctrl, which the shell needs (Ctrl+C, Ctrl+D…),
+        // so the app's shortcuts use Ctrl+Shift, Ctrl+Shift+Alt and Ctrl+Alt instead.
+        #[cfg(target_os = "macos")]
+        let (cmd, cmd_shift, cmd_alt) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT, Modifiers::COMMAND | Modifiers::ALT);
+        #[cfg(not(target_os = "macos"))]
+        let (cmd, cmd_shift, cmd_alt) = (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::ALT,
+        );
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let sc = |m, k| KeyboardShortcut::new(m, k);
@@ -865,7 +872,11 @@ impl FlintApp {
         if consume(ctx, sc(cmd, Key::Q)) {
             self.quit_prompt = true;
         }
-        if consume(ctx, sc(Modifiers::COMMAND | Modifiers::CTRL, Key::F)) {
+        #[cfg(target_os = "macos")]
+        let fullscreen_key = sc(Modifiers::COMMAND | Modifiers::CTRL, Key::F);
+        #[cfg(not(target_os = "macos"))]
+        let fullscreen_key = sc(Modifiers::NONE, Key::F11);
+        if consume(ctx, fullscreen_key) {
             let full = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
@@ -955,12 +966,15 @@ impl FlintApp {
                         pane.write(text.as_bytes());
                     }
                 }
-                Event::Copy => {
+                // Elsewhere Ctrl+C is the interrupt key and Ctrl+Shift+C copies; Ctrl+X is a shell key too.
+                Event::Copy if cfg!(target_os = "macos") || ctx.input(|i| i.modifiers.shift) => {
                     let text = pane.term.lock().selection_to_string();
                     if let Some(text) = text {
                         ctx.copy_text(text);
                     }
                 }
+                Event::Copy => pane.write(b"\x03"),
+                Event::Cut if !cfg!(target_os = "macos") => pane.write(b"\x18"),
                 _ => {}
             }
         }
