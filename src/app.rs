@@ -11,14 +11,16 @@ use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use egui::{
-    Event, FontId, Frame, Id, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Stroke,
+    Align, Color32, Event, FontId, Frame, Id, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Stroke,
     RichText, Sense, Vec2, ViewportCommand,
 };
 use serde_json::json;
 
 use crate::keys::key_bytes;
 use crate::layout::{Layout, PaneId, neighbour};
-use crate::pane::Pane;
+use crate::pane::{Pane, PaneOpts};
+use crate::settings::{CursorChoice, FontChoice};
+use alacritty_terminal::vte::ansi::CursorShape;
 use crate::profile::Profile;
 use crate::render;
 use crate::settings::Settings;
@@ -96,6 +98,7 @@ pub struct FlintApp {
     applied_dark: Option<bool>,
     /// Tab being renamed (double-click or the menu), its edit buffer, and whether to focus it.
     renaming: Option<usize>,
+    settings_page: SettingsPage,
     rename_buf: String,
     rename_focus: bool,
     last_title: String,
@@ -150,12 +153,15 @@ impl FlintApp {
             mouse_pane: None,
             applied_dark: None,
             renaming: None,
+            settings_page: SettingsPage::General,
             rename_buf: String::new(),
             rename_focus: false,
             last_title: String::new(),
         };
-        install_fonts(&cc.egui_ctx);
+        install_fonts(&cc.egui_ctx, app.settings.font);
         app.new_tab_in(&cc.egui_ctx, None);
+        // Testing aid: open Settings at start (used for screenshots).
+        app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
         app.bench_setup(&cc.egui_ctx);
         app
     }
@@ -165,9 +171,22 @@ impl FlintApp {
         self.next_id
     }
 
+    fn pane_opts(&self) -> PaneOpts {
+        PaneOpts {
+            scrollback: self.settings.scrollback,
+            cursor: match self.settings.cursor {
+                CursorChoice::Block => CursorShape::Block,
+                CursorChoice::Beam => CursorShape::Beam,
+                CursorChoice::Underline => CursorShape::Underline,
+            },
+            shell: (!self.settings.shell.trim().is_empty()).then(|| self.settings.shell.trim().to_string()),
+        }
+    }
+
     fn spawn_pane(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
         let id = self.fresh_id();
-        match Pane::spawn(id, cwd.as_deref(), 80, 24, self.term_tx.clone(), ctx.clone()) {
+        let opts = self.pane_opts();
+        match Pane::spawn(id, cwd.as_deref(), &opts, 80, 24, self.term_tx.clone(), ctx.clone()) {
             Ok(pane) => {
                 self.panes.insert(id, pane);
                 Some(id)
@@ -829,70 +848,172 @@ impl FlintApp {
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let pal = self.pal;
         let mut open = self.settings_open;
         let mut changed = false;
+        let mut font_changed = false;
         let mut check_now = false;
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
+            .fixed_size([680.0, 480.0])
             .show(ctx, |ui| {
-                let pal = self.pal;
-                section(ui, &pal, "Appearance");
-                ui.horizontal(|ui| {
-                    ui.label("Theme");
-                    for (mode, label) in [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")] {
-                        if ui.selectable_value(&mut self.settings.theme, mode, label).changed() {
-                            changed = true;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(170.0, 440.0), egui::Layout::top_down(Align::LEFT), |ui| {
+                        ui.add_space(6.0);
+                        for page in SettingsPage::ALL {
+                            let selected = self.settings_page == page;
+                            if ui
+                                .add_sized(
+                                    [160.0, 30.0],
+                                    egui::Button::new(RichText::new(page.title()).size(13.0))
+                                        .fill(if selected { pal.selected } else { Color32::TRANSPARENT })
+                                        .frame(selected),
+                                )
+                                .clicked()
+                            {
+                                self.settings_page = page;
+                            }
                         }
-                    }
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+                            ui.set_width(480.0);
+                            ui.add_space(6.0);
+                            match self.settings_page {
+                                SettingsPage::General => {
+                                    ui.label(RichText::new("FONT").size(11.0).color(pal.muted));
+                                    card(ui, &pal, |ui| {
+                                        row(ui, &pal, "Font", Some("Icon Nerd luôn đúng một ô"), |ui| {
+                                            font_changed |= segmented(
+                                                ui,
+                                                &mut self.settings.font,
+                                                &[(FontChoice::JetBrains, "JetBrains Mono"), (FontChoice::SfMono, "SF Mono")],
+                                            );
+                                        });
+                                        if self.settings.font == FontChoice::SfMono && sf_mono_bytes().is_none() {
+                                            ui.label(RichText::new("SF Mono chưa có trên máy này, đang dùng JetBrains Mono.").size(11.0).color(pal.muted));
+                                        }
+                                        ui.separator();
+                                        ui.add_space(8.0);
+                                        ui.add(egui::Label::new(
+                                            RichText::new("~/Work/api  main  ⚡ Hello, Flint")
+                                                .font(FontId::monospace(self.settings.font_size))
+                                                .color(pal.text),
+                                        ));
+                                        ui.add_space(8.0);
+                                        row(ui, &pal, "Cỡ chữ", None, |ui| {
+                                            changed |= ui
+                                                .add(egui::Slider::new(&mut self.settings.font_size, 10.0..=20.0).step_by(1.0).fixed_decimals(0).suffix(" pt"))
+                                                .changed();
+                                        });
+                                    });
+                                }
+                                SettingsPage::Appearance => {
+                                    ui.label(RichText::new("GIAO DIỆN").size(11.0).color(pal.muted));
+                                    card(ui, &pal, |ui| {
+                                        row(ui, &pal, "Chế độ", Some("Theo hệ thống, hoặc chọn sáng hay tối"), |ui| {
+                                            changed |= segmented(
+                                                ui,
+                                                &mut self.settings.theme,
+                                                &[(ThemeMode::System, "Hệ thống"), (ThemeMode::Light, "Sáng"), (ThemeMode::Dark, "Tối")],
+                                            );
+                                        });
+                                    });
+                                }
+                                SettingsPage::Terminal => {
+                                    ui.label(RichText::new("TERMINAL").size(11.0).color(pal.muted));
+                                    card(ui, &pal, |ui| {
+                                        row(ui, &pal, "Lịch sử cuộn", Some("Áp dụng cho tab mới"), |ui| {
+                                            changed |= ui
+                                                .add(egui::DragValue::new(&mut self.settings.scrollback).range(1000..=20000).speed(100).suffix(" dòng"))
+                                                .changed();
+                                        });
+                                        ui.separator();
+                                        row(ui, &pal, "Kiểu con trỏ", None, |ui| {
+                                            changed |= segmented(
+                                                ui,
+                                                &mut self.settings.cursor,
+                                                &[(CursorChoice::Block, "Khối"), (CursorChoice::Beam, "Vạch"), (CursorChoice::Underline, "Gạch")],
+                                            );
+                                        });
+                                        ui.separator();
+                                        row(ui, &pal, "Shell", Some("Để trống để dùng shell đăng nhập"), |ui| {
+                                            changed |= ui
+                                                .add(egui::TextEdit::singleline(&mut self.settings.shell).desired_width(180.0).hint_text("/bin/zsh"))
+                                                .changed();
+                                        });
+                                    });
+                                }
+                                SettingsPage::Updates => {
+                                    ui.label(RichText::new("CẬP NHẬT").size(11.0).color(pal.muted));
+                                    card(ui, &pal, |ui| {
+                                        let mut auto = self.settings.check_updates;
+                                        row(ui, &pal, "Tự kiểm tra khi mở", Some("10 giây sau khi mở, rồi mỗi 6 giờ"), |ui| {
+                                            if ui.checkbox(&mut auto, "").changed() {
+                                                self.settings.check_updates = auto;
+                                                changed = true;
+                                            }
+                                        });
+                                        ui.separator();
+                                        row(ui, &pal, "Kiểm tra ngay", None, |ui| {
+                                            let label = if self.checking { "Đang kiểm tra…" } else { "Kiểm tra" };
+                                            if ui.add_enabled(!self.checking, egui::Button::new(label)).clicked() {
+                                                check_now = true;
+                                            }
+                                        });
+                                        if !self.update_status.is_empty() {
+                                            ui.label(RichText::new(&self.update_status).color(pal.muted).size(12.0));
+                                        }
+                                        if let Some(err) = &self.update_error {
+                                            ui.label(RichText::new(err).color(pal.attention).size(12.0));
+                                        }
+                                        if self.settings.last_checked > 0 {
+                                            ui.label(RichText::new(format!("Lần kiểm tra cuối: {}", ago(self.settings.last_checked))).color(pal.muted).size(12.0));
+                                        }
+                                    });
+                                }
+                                SettingsPage::Privacy => {
+                                    ui.label(RichText::new("QUYỀN RIÊNG TƯ").size(11.0).color(pal.muted));
+                                    card(ui, &pal, |ui| {
+                                        row(
+                                            ui,
+                                            &pal,
+                                            "Gửi dữ liệu sử dụng ẩn danh",
+                                            Some("Lần mở app, cập nhật và tính năng bạn dùng. Không bao giờ gồm lệnh, thư mục hay nội dung terminal."),
+                                            |ui| {
+                                                changed |= ui.checkbox(&mut self.settings.share_usage, "").changed();
+                                            },
+                                        );
+                                    });
+                                }
+                                SettingsPage::About => {
+                                    ui.label(RichText::new("GIỚI THIỆU").size(11.0).color(pal.muted));
+                                    card(ui, &pal, |ui| {
+                                        row(ui, &pal, "Flint", Some(&format!("Phiên bản {}", env!("CARGO_PKG_VERSION"))), |_| {});
+                                        ui.separator();
+                                        row(ui, &pal, "Tác giả", Some("Ha Phung Quang Vu · vuhpquang.com"), |_| {});
+                                        ui.separator();
+                                        row(ui, &pal, "Mã nguồn", Some("github.com/vuhpquang/flint-terminal"), |_| {});
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("© 2026 Ha Phung Quang Vu").size(11.0).color(pal.muted));
+                                }
+                            }
+                        });
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Font size");
-                    if ui.add(egui::Slider::new(&mut self.settings.font_size, 10.0..=20.0).step_by(1.0).suffix(" pt")).changed() {
-                        changed = true;
-                    }
-                });
-
-                ui.add_space(10.0);
-                section(ui, &pal, "Updates");
-                let mut auto = self.settings.check_updates;
-                if ui.checkbox(&mut auto, "Check for updates automatically").changed() {
-                    self.settings.check_updates = auto;
-                    changed = true;
-                }
-                ui.horizontal(|ui| {
-                    let label = if self.checking { "Checking…" } else { "Check for Updates" };
-                    if ui.add_enabled(!self.checking, egui::Button::new(label)).clicked() {
-                        check_now = true;
-                    }
-                    if !self.update_status.is_empty() {
-                        ui.label(RichText::new(&self.update_status).color(pal.muted));
-                    }
-                });
-                if let Some(err) = &self.update_error {
-                    ui.label(RichText::new(err).color(pal.attention).size(12.0));
-                }
-                if self.settings.last_checked > 0 {
-                    ui.label(RichText::new(format!("Last checked {}", ago(self.settings.last_checked))).color(pal.muted).size(12.0));
-                }
-
-                ui.add_space(10.0);
-                section(ui, &pal, "Privacy");
-                if ui.checkbox(&mut self.settings.share_usage, "Share anonymous usage data").changed() {
-                    changed = true;
-                }
-                ui.label(
-                    RichText::new(
-                        "Launches, updates and the features you open, sent to the developer's own analytics. \
-                         Never commands, folders or terminal output.",
-                    )
-                    .color(pal.muted)
-                    .size(12.0),
-                );
             });
         self.settings_open = open;
+        if font_changed {
+            install_fonts(ctx, self.settings.font);
+            changed = true;
+        }
         if changed {
             self.settings.save();
         }
@@ -960,11 +1081,6 @@ impl FlintApp {
             _ => {}
         }
     }
-}
-
-fn section(ui: &mut egui::Ui, pal: &Palette, title: &str) {
-    ui.label(RichText::new(title).strong().color(pal.muted).size(11.0));
-    ui.add_space(2.0);
 }
 
 fn ago(ts: i64) -> String {
@@ -1068,23 +1184,106 @@ fn themed_visuals(dark: bool, pal: &Palette) -> egui::Visuals {
     v
 }
 
-/// JetBrains Mono Nerd Font (Mono variant) is the terminal font: every icon is one cell wide.
-/// It is also the fallback for the interface, so icons in labels render too.
-fn install_fonts(ctx: &egui::Context) {
+/// The terminal font is the chosen family; the bundled JetBrains Mono Nerd Font follows it,
+/// so every Nerd icon still renders one cell wide. It is also the interface's fallback.
+fn install_fonts(ctx: &egui::Context, choice: FontChoice) {
     let mut fonts = egui::FontDefinitions::default();
+    let bundled = "jetbrains-nerd-mono";
     fonts.font_data.insert(
-        "jetbrains-nerd-mono".into(),
+        bundled.into(),
         std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"))),
     );
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .insert(0, "jetbrains-nerd-mono".into());
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .push("jetbrains-nerd-mono".into());
+    let mut mono: Vec<String> = Vec::new();
+    if choice == FontChoice::SfMono {
+        if let Some(bytes) = sf_mono_bytes() {
+            fonts.font_data.insert("sf-mono".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            mono.push("sf-mono".into());
+        }
+    }
+    mono.push(bundled.into());
+    fonts.families.entry(egui::FontFamily::Monospace).or_default().splice(0..0, mono);
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().push(bundled.into());
     ctx.set_fonts(fonts);
+}
+
+/// SF Mono from the system font folders, if installed. Missing means the bundled font is used.
+fn sf_mono_bytes() -> Option<Vec<u8>> {
+    let mut candidates = vec![PathBuf::from("/Library/Fonts/SF-Mono-Regular.otf")];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("Library/Fonts/SF-Mono-Regular.otf"));
+    }
+    candidates.iter().find_map(|p| std::fs::read(p).ok())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    General,
+    Appearance,
+    Terminal,
+    Updates,
+    Privacy,
+    About,
+}
+
+impl SettingsPage {
+    const ALL: [SettingsPage; 6] = [
+        SettingsPage::General,
+        SettingsPage::Appearance,
+        SettingsPage::Terminal,
+        SettingsPage::Updates,
+        SettingsPage::Privacy,
+        SettingsPage::About,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            SettingsPage::General => "Chung",
+            SettingsPage::Appearance => "Giao diện",
+            SettingsPage::Terminal => "Terminal",
+            SettingsPage::Updates => "Cập nhật",
+            SettingsPage::Privacy => "Quyền riêng tư",
+            SettingsPage::About => "Giới thiệu",
+        }
+    }
+}
+
+/// A rounded group of rows, like a settings card.
+fn card(ui: &mut egui::Ui, pal: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(pal.pane_active)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(0, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// One row: label (and a hint) on the left, the control on the right.
+fn row(ui: &mut egui::Ui, pal: &Palette, label: &str, hint: Option<&str>, control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            ui.label(label);
+            if let Some(hint) = hint {
+                ui.label(RichText::new(hint).size(11.0).color(pal.muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(14.0);
+            control(ui);
+        });
+    });
+}
+
+/// A row of choices, one of them selected. Returns true when the choice changed.
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    for (v, label) in options.iter().rev() {
+        if ui.selectable_value(value, *v, *label).changed() {
+            changed = true;
+        }
+    }
+    changed
 }

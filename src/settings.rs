@@ -6,6 +6,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeMode;
 
+/// The terminal font. Icons always fall back to the bundled Nerd Font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FontChoice {
+    /// JetBrains Mono Nerd Font Mono, bundled with the app.
+    #[default]
+    JetBrains,
+    /// SF Mono, from the system's font folders when installed.
+    SfMono,
+}
+
+/// Cursor shape for new panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorChoice {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -27,6 +48,12 @@ pub struct Settings {
     pub last_version: String,
     /// Width of the tab sidebar in points.
     pub sidebar_width: f32,
+    pub font: FontChoice,
+    /// Lines of scrollback kept per pane (applies to new panes).
+    pub scrollback: usize,
+    pub cursor: CursorChoice,
+    /// Shell to start; empty means the login shell.
+    pub shell: String,
 }
 
 impl Default for Settings {
@@ -42,6 +69,10 @@ impl Default for Settings {
             install_id: uuid::Uuid::new_v4().to_string(),
             last_version: String::new(),
             sidebar_width: 212.0,
+            font: FontChoice::default(),
+            scrollback: 5_000,
+            cursor: CursorChoice::default(),
+            shell: String::new(),
         }
     }
 }

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::tty::Shell;
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
@@ -29,6 +31,15 @@ impl EventListener for Listener {
         let _ = self.tx.send((self.id, event));
         self.ctx.request_repaint();
     }
+}
+
+/// Settings that apply when a pane starts.
+#[derive(Clone)]
+pub struct PaneOpts {
+    pub scrollback: usize,
+    pub cursor: CursorShape,
+    /// `None` uses the login shell.
+    pub shell: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +87,7 @@ impl Pane {
     pub fn spawn(
         id: PaneId,
         cwd: Option<&Path>,
+        opts: &PaneOpts,
         cols: usize,
         rows: usize,
         tx: Sender<(PaneId, Event)>,
@@ -84,7 +96,8 @@ impl Pane {
         let listener = Listener { id, tx, ctx };
         let term = Term::new(
             Config {
-                scrolling_history: 5_000,
+                scrolling_history: opts.scrollback,
+                default_cursor_style: CursorStyle { shape: opts.cursor, blinking: false },
                 ..Config::default()
             },
             &Dims { cols, rows },
@@ -98,6 +111,7 @@ impl Pane {
         };
         let options = tty::Options {
             working_directory: cwd.map(Path::to_path_buf),
+            shell: opts.shell.as_ref().map(|p| Shell::new(p.clone(), Vec::new())),
             drain_on_exit: true,
             env: HashMap::from([("COLORTERM".to_string(), "truecolor".to_string())]),
             ..Default::default()
