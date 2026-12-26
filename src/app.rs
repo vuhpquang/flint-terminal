@@ -41,6 +41,17 @@ const POLL_EVERY: Duration = Duration::from_millis(1500);
 const UPDATE_FIRST: Duration = Duration::from_secs(10);
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
+#[derive(Clone, Copy)]
+enum PaneAction {
+    Copy,
+    Paste,
+    SplitRight,
+    SplitDown,
+    Close,
+    RenameTab,
+    Clear,
+}
+
 enum MenuAction {
     Rename,
     Split(bool),
@@ -104,6 +115,8 @@ pub struct FlintApp {
     settings_page: SettingsPage,
     /// Right-click menu of a tab: the tab and where it opened.
     tab_menu: Option<(usize, Pos2)>,
+    /// Right-click menu of a terminal pane: the pane and where it opened.
+    pane_menu: Option<(PaneId, Pos2)>,
     /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
     font_db: Option<fontdb::Database>,
     font_picker: bool,
@@ -165,6 +178,7 @@ impl FlintApp {
             renaming: None,
             settings_page: SettingsPage::General,
             tab_menu: None,
+            pane_menu: None,
             font_db: None,
             font_picker: false,
             started_at: Instant::now(),
@@ -599,7 +613,7 @@ impl FlintApp {
         let app_cursor = pane.term.lock().mode().contains(TermMode::APP_CURSOR);
         for event in events {
             match event {
-                Event::Key { key, pressed: true, modifiers, .. } if !modifiers.command => {
+                Event::Key { key, pressed: true, modifiers, .. } => {
                     if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
                         pane.write(&bytes);
                     }
@@ -806,8 +820,13 @@ impl FlintApp {
             }
 
             let resp = ui.interact(*rect, Id::new(("pane", *id)), Sense::click_and_drag());
-            if resp.clicked() || resp.drag_started() {
+            if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
                 self.tabs[tab_index].focused = *id;
+            }
+            if resp.secondary_clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    self.pane_menu = Some((*id, p));
+                }
             }
             let pointer = resp.interact_pointer_pos();
             let Some(pane) = self.panes.get_mut(id) else { continue };
@@ -1011,9 +1030,9 @@ impl FlintApp {
                     }
                     ui.add_space(8.0);
                     widgets::card(ui, pal, |ui| {
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                             for name in &families {
-                                if widgets::nav_item(ui, pal, name, *name == current).clicked() {
+                                if widgets::list_item(ui, pal, name, *name == current).clicked() {
                                     self.settings.font_family = name.clone();
                                     *font_changed = true;
                                     *changed = true;
@@ -1126,6 +1145,96 @@ impl FlintApp {
             }
         }
         let _ = ctx;
+    }
+
+    /// The terminal's right-click menu: copy, paste, split, close, rename, clear.
+    fn pane_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some((id, pos)) = self.pane_menu else { return };
+        if !self.panes.contains_key(&id) {
+            self.pane_menu = None;
+            return;
+        }
+        let pal = self.pal;
+        let mut action = None;
+        let area = egui::Area::new(Id::new("pane-menu"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(4, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(230.0);
+                        for (label, key, act) in [
+                            ("Copy", "⌘C", PaneAction::Copy),
+                            ("Paste", "⌘V", PaneAction::Paste),
+                        ] {
+                            if widgets::menu_item_key(ui, &pal, label, key).clicked() {
+                                action = Some(act);
+                            }
+                        }
+                        widgets::divider(ui, &pal);
+                        for (label, key, act) in [
+                            ("Split Right", "⌘D", PaneAction::SplitRight),
+                            ("Split Down", "⌘⇧D", PaneAction::SplitDown),
+                            ("Close Pane", "⌘W", PaneAction::Close),
+                        ] {
+                            if widgets::menu_item_key(ui, &pal, label, key).clicked() {
+                                action = Some(act);
+                            }
+                        }
+                        widgets::divider(ui, &pal);
+                        for (label, key, act) in [
+                            ("Rename Tab", "", PaneAction::RenameTab),
+                            ("Clear", "⌘K", PaneAction::Clear),
+                        ] {
+                            if widgets::menu_item_key(ui, &pal, label, key).clicked() {
+                                action = Some(act);
+                            }
+                        }
+                    });
+            });
+        let outside = ctx.input(|i| i.pointer.any_pressed())
+            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !area.response.rect.contains(p));
+        if action.is_some() || outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.pane_menu = None;
+        }
+        let Some(action) = action else { return };
+        let Some(index) = self.tabs.iter().position(|t| {
+            let mut ids = Vec::new();
+            t.layout.panes(&mut ids);
+            ids.contains(&id)
+        }) else {
+            return;
+        };
+        self.select_tab(index);
+        self.tabs[index].focused = id;
+        match action {
+            PaneAction::Copy => {
+                let text = self.panes.get(&id).and_then(|p| p.term.lock().selection_to_string());
+                if let Some(text) = text {
+                    ctx.copy_text(text);
+                }
+            }
+            PaneAction::Paste => {
+                let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok();
+                if let (Some(text), Some(pane)) = (text, self.panes.get(&id)) {
+                    let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+                    if bracketed {
+                        pane.write(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).as_bytes());
+                    } else {
+                        pane.write(text.as_bytes());
+                    }
+                }
+            }
+            PaneAction::SplitRight => self.split(ctx, true),
+            PaneAction::SplitDown => self.split(ctx, false),
+            PaneAction::Close => self.close_pane(ctx),
+            PaneAction::RenameTab => self.start_rename(index),
+            PaneAction::Clear => self.clear_focused(),
+        }
     }
 
     /// The tab's right-click menu: our own popup, closed by a click outside or Esc.
@@ -1313,6 +1422,7 @@ impl eframe::App for FlintApp {
             });
 
         self.tab_menu_ui(ctx);
+        self.pane_menu_ui(ctx);
         self.settings_ui(ctx);
         self.update_offer_ui(ctx);
 

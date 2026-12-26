@@ -3,6 +3,23 @@
 use egui::{Key, Modifiers};
 
 pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    // macOS editing keys, as Terminal.app sends them to the shell.
+    if mods.alt {
+        match key {
+            Key::Backspace => return Some(b"\x1b\x7f".to_vec()), // delete the word before the cursor
+            Key::ArrowLeft => return Some(b"\x1bb".to_vec()),     // word left
+            Key::ArrowRight => return Some(b"\x1bf".to_vec()),    // word right
+            _ => {}
+        }
+    }
+    if mods.command {
+        return match key {
+            Key::Backspace => Some(vec![0x15]), // kill the line before the cursor
+            Key::ArrowLeft => Some(vec![0x01]), // start of line
+            Key::ArrowRight => Some(vec![0x05]), // end of line
+            _ => None,
+        };
+    }
     let fixed: &[u8] = match key {
         Key::Enter => b"\r",
         Key::Tab if mods.shift => b"\x1b[Z",
@@ -51,6 +68,15 @@ fn control_byte(key: Key) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_and_command_editing_keys() {
+        assert_eq!(key_bytes(Key::Backspace, Modifiers::ALT, false).unwrap(), b"\x1b\x7f");
+        assert_eq!(key_bytes(Key::ArrowLeft, Modifiers::ALT, false).unwrap(), b"\x1bb");
+        assert_eq!(key_bytes(Key::Backspace, Modifiers::COMMAND, false).unwrap(), vec![0x15]);
+        assert_eq!(key_bytes(Key::ArrowRight, Modifiers::COMMAND, false).unwrap(), vec![0x05]);
+        assert!(key_bytes(Key::A, Modifiers::COMMAND, false).is_none());
+    }
 
     #[test]
     fn arrows_respect_application_cursor_mode() {

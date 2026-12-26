@@ -152,3 +152,47 @@ pub fn menu_item(ui: &mut Ui, pal: &Palette, label: &str, danger: bool) -> Respo
     );
     resp
 }
+
+/// A menu item with its keyboard shortcut written on the right, in muted text.
+pub fn menu_item_key(ui: &mut Ui, pal: &Palette, label: &str, shortcut: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.shrink(4.0), 6.0, pal.selected);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        pal.text,
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 12.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        shortcut,
+        FontId::monospace(12.0),
+        pal.muted,
+    );
+    resp
+}
+
+/// A row in a long list (the font picker): taller and larger text than a navigation item.
+pub fn list_item(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, 8.0, pal.selected);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, pal.hover);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.0),
+        if selected { pal.text } else { pal.text },
+    );
+    if selected {
+        ui.painter().circle_filled(Pos2::new(rect.right() - 14.0, rect.center().y), 3.5, pal.accent);
+    }
+    resp
+}

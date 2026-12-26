@@ -113,7 +113,12 @@ impl Pane {
             working_directory: cwd.map(Path::to_path_buf),
             shell: opts.shell.as_ref().map(|p| Shell::new(p.clone(), Vec::new())),
             drain_on_exit: true,
-            env: HashMap::from([("COLORTERM".to_string(), "truecolor".to_string())]),
+            // `alacritty` terminfo is not installed on most Macs, so programs would fall back;
+            // xterm-256color is everywhere and covers what Flint draws.
+            env: HashMap::from([
+                ("TERM".to_string(), "xterm-256color".to_string()),
+                ("COLORTERM".to_string(), "truecolor".to_string()),
+            ]),
             ..Default::default()
         };
         let pty = tty::new(&options, window_size, id)?;

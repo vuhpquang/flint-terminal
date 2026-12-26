@@ -15,6 +15,7 @@ libc = "0.2"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 fontdb = "0.23"
+arboard = "3"
 
 [profile.release]
 lto = "thin"
