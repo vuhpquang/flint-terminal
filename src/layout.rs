@@ -5,7 +5,7 @@ use egui::{Rect, pos2};
 pub type PaneId = u64;
 
 /// Width of the gap between two panes (the divider is drawn in it).
-pub const GAP: f32 = 1.0;
+pub const GAP: f32 = 8.0;
 
 #[derive(Clone, Debug)]
 pub enum Layout {
@@ -47,23 +47,6 @@ impl Layout {
                     a.rects(top, out);
                     b.rects(bottom, out);
                 }
-            }
-        }
-    }
-
-    /// Divider lines (as thin rects) between the panes of this split tree.
-    pub fn dividers(&self, rect: Rect, out: &mut Vec<Rect>) {
-        if let Layout::Split { vertical, a, b } = self {
-            if *vertical {
-                let mid = rect.center().x;
-                out.push(Rect::from_min_max(pos2(mid - GAP / 2.0, rect.min.y), pos2(mid + GAP / 2.0, rect.max.y)));
-                a.dividers(Rect::from_min_max(rect.min, pos2(mid - GAP / 2.0, rect.max.y)), out);
-                b.dividers(Rect::from_min_max(pos2(mid + GAP / 2.0, rect.min.y), rect.max), out);
-            } else {
-                let mid = rect.center().y;
-                out.push(Rect::from_min_max(pos2(rect.min.x, mid - GAP / 2.0), pos2(rect.max.x, mid + GAP / 2.0)));
-                a.dividers(Rect::from_min_max(rect.min, pos2(rect.max.x, mid - GAP / 2.0)), out);
-                b.dividers(Rect::from_min_max(pos2(rect.min.x, mid + GAP / 2.0), rect.max), out);
             }
         }
     }

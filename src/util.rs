@@ -1,7 +1,6 @@
 //! Small helpers: time, working directory, git branch.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> i64 {
@@ -46,14 +45,7 @@ pub fn cwd_of(pid: u32) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("lsof")
-            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|l| l.strip_prefix('n'))
-            .map(PathBuf::from)
+        native::cwd(pid)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -121,5 +113,90 @@ mod tests {
     fn short_name_uses_last_component() {
         assert_eq!(short_name(Path::new("/Users/x/Work/api")), "api");
         assert_eq!(short_name(Path::new("/")), "/");
+    }
+}
+
+/// Name of the process group leader in the terminal's foreground, read straight from the
+/// PTY master. `None` when the shell itself is in front or it cannot be read.
+pub fn foreground_program(master_fd: std::os::fd::RawFd, shell_pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        // SAFETY: tcgetpgrp only reads the terminal's foreground group; a stale fd just fails.
+        let pgid = unsafe { libc::tcgetpgrp(master_fd) };
+        if pgid <= 0 || pgid as u32 == shell_pid {
+            return None;
+        }
+        process_name(pgid as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (master_fd, shell_pid);
+        None
+    }
+}
+
+/// Short name of a process (at most 16 characters on macOS).
+pub fn process_name(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        native::name(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use std::ffi::{CStr, c_int, c_void};
+    use std::path::PathBuf;
+
+    // libproc, from libSystem. No process is spawned: this is a kernel query.
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    const PROC_PIDVNODEPATHINFO: c_int = 9;
+    /// `struct proc_vnodepathinfo`: two `vnode_info_path` (cwd, root), each 152 + 1024 bytes.
+    const VNODE_PATH_INFO_LEN: usize = 2 * (152 + 1024);
+    /// The current directory's path starts after its 152-byte `vnode_info`.
+    const CWD_PATH_OFFSET: usize = 152;
+    const MAXPATHLEN: usize = 1024;
+
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        let mut buf = vec![0u8; VNODE_PATH_INFO_LEN];
+        // SAFETY: the buffer is exactly the size of the struct the kernel fills.
+        let n = unsafe {
+            proc_pidinfo(
+                pid as c_int,
+                PROC_PIDVNODEPATHINFO,
+                0,
+                buf.as_mut_ptr() as *mut c_void,
+                VNODE_PATH_INFO_LEN as c_int,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        let path = &buf[CWD_PATH_OFFSET..CWD_PATH_OFFSET + MAXPATHLEN];
+        let s = CStr::from_bytes_until_nul(path).ok()?.to_str().ok()?;
+        (!s.is_empty()).then(|| PathBuf::from(s))
+    }
+
+    pub fn name(pid: u32) -> Option<String> {
+        let mut buf = [0u8; 64];
+        // SAFETY: proc_name writes at most buffersize bytes, NUL-terminated.
+        let n = unsafe { proc_name(pid as c_int, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok().map(str::to_string)
     }
 }

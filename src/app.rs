@@ -11,7 +11,7 @@ use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use egui::{
-    Align, Event, FontId, Frame, Id, Key, KeyboardShortcut, Layout as UiLayout, Modifiers, Pos2, Rect,
+    Event, FontId, Frame, Id, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Stroke,
     RichText, Sense, Vec2, ViewportCommand,
 };
 use serde_json::json;
@@ -19,14 +19,18 @@ use serde_json::json;
 use crate::keys::key_bytes;
 use crate::layout::{Layout, PaneId, neighbour};
 use crate::pane::Pane;
+use crate::profile::Profile;
 use crate::render;
 use crate::settings::Settings;
 use crate::telemetry::Telemetry;
 use crate::theme::{Palette, ThemeMode};
 use crate::updater::{self, InstallError, Release};
-use crate::util::{cwd_of, git_branch, now_secs, short_name};
+use crate::util::{cwd_of, foreground_program, git_branch, now_secs, short_name};
 
 const PAD: f32 = 8.0;
+const CARD_RADIUS: f32 = 10.0;
+const TEXT_INSET: f32 = 10.0;
+const DEFAULT_BENCH_CMD: &str = "perl -e '$|=1; $i=0; while(1){ printf(\"\\e[2K\\r* thinking step %d: reading files and editing code\\n\", $i++); select(undef,undef,undef,0.02) }'";
 const SIDEBAR_WIDTH: f32 = 212.0;
 const TAB_ROW: f32 = 46.0;
 const POLL_EVERY: Duration = Duration::from_millis(1500);
@@ -45,6 +49,7 @@ struct Probe {
     pane: PaneId,
     cwd: Option<PathBuf>,
     branch: Option<String>,
+    program: Option<String>,
 }
 
 enum UpdateMsg {
@@ -79,11 +84,14 @@ pub struct FlintApp {
     update_status: String,
     update_error: Option<String>,
     telemetry: Telemetry,
+    profile: Profile,
     mouse_pane: Option<PaneId>,
+    applied_dark: Option<bool>,
+    last_title: String,
 }
 
 impl FlintApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, process_start: Instant) -> Self {
         let mut settings = Settings::load();
         let (term_tx, term_rx) = mpsc::channel();
         let (probe_tx, probe_rx) = mpsc::channel();
@@ -127,9 +135,13 @@ impl FlintApp {
             update_status: String::new(),
             update_error: None,
             telemetry,
+            profile: Profile::from_env(process_start),
             mouse_pane: None,
+            applied_dark: None,
+            last_title: String::new(),
         };
         app.new_tab_in(&cc.egui_ctx, None);
+        app.bench_setup(&cc.egui_ctx);
         app
     }
 
@@ -165,6 +177,23 @@ impl FlintApp {
                 attention: false,
             });
             self.active = self.tabs.len() - 1;
+        }
+    }
+
+    /// Benchmark setup, only with `FLINT_BENCH=N`: N tabs (optionally split once each),
+    /// every pane running a stream of output that imitates a busy agent session.
+    fn bench_setup(&mut self, ctx: &egui::Context) {
+        let Some(n) = std::env::var("FLINT_BENCH").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+        let split = std::env::var_os("FLINT_BENCH_SPLIT").is_some();
+        for _ in 1..n {
+            self.new_tab_in(ctx, None);
+            if split {
+                self.split(ctx, true);
+            }
+        }
+        let cmd = std::env::var("FLINT_BENCH_CMD").unwrap_or_else(|_| DEFAULT_BENCH_CMD.to_string());
+        for pane in self.panes.values() {
+            pane.write(format!("{cmd}\r").as_bytes());
         }
     }
 
@@ -260,6 +289,14 @@ impl FlintApp {
                     }
                 }
                 TermEvent::ClipboardStore(_, s) => ctx.copy_text(s),
+                TermEvent::Wakeup => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        if !p.got_output {
+                            p.got_output = true;
+                            self.profile.first_output(p.spawned);
+                        }
+                    }
+                }
                 TermEvent::Bell => self.mark_attention(tab_index),
                 TermEvent::ChildExit(_) | TermEvent::Exit => {
                     if let Some(p) = self.panes.get_mut(&id) {
@@ -286,6 +323,7 @@ impl FlintApp {
             for p in probes {
                 if let Some(pane) = self.panes.get_mut(&p.pane) {
                     pane.cwd = p.cwd;
+                    pane.program = p.program;
                 }
                 match p.branch {
                     Some(b) => {
@@ -300,16 +338,19 @@ impl FlintApp {
         if !self.probe_busy && self.last_probe.elapsed() >= POLL_EVERY {
             self.last_probe = Instant::now();
             self.probe_busy = true;
-            let input: Vec<(PaneId, u32)> = self.panes.values().map(|p| (p.id, p.pid)).collect();
+            // (pane, shell pid, PTY master fd): all read in the background, no process is spawned.
+            let input: Vec<(PaneId, u32, std::os::fd::RawFd)> =
+                self.panes.values().map(|p| (p.id, p.pid, p.master_fd)).collect();
             let tx = self.probe_tx.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let probes = input
                     .into_iter()
-                    .map(|(pane, pid)| {
+                    .map(|(pane, pid, fd)| {
                         let cwd = cwd_of(pid);
                         let branch = cwd.as_deref().and_then(git_branch);
-                        Probe { pane, cwd, branch }
+                        let program = foreground_program(fd, pid);
+                        Probe { pane, cwd, branch, program }
                     })
                     .collect();
                 let _ = tx.send(probes);
@@ -319,6 +360,7 @@ impl FlintApp {
         ctx.request_repaint_after(POLL_EVERY);
     }
 
+    /// Tab title (the folder of the focused pane) and the line under it (branch · program).
     fn tab_label(&self, index: usize) -> (String, Option<String>) {
         let tab = &self.tabs[index];
         let pane = self.panes.get(&tab.focused);
@@ -326,7 +368,15 @@ impl FlintApp {
             .and_then(|p| p.cwd.as_deref().map(short_name))
             .or_else(|| pane.and_then(|p| p.title.clone()))
             .unwrap_or_else(|| "shell".into());
-        (title, self.branches.get(&tab.focused).cloned())
+        let mut parts = Vec::new();
+        if let Some(b) = self.branches.get(&tab.focused) {
+            parts.push(b.clone());
+        }
+        if let Some(prog) = pane.and_then(|p| p.program.clone()) {
+            parts.push(prog);
+        }
+        let sub = (!parts.is_empty()).then(|| parts.join(" · "));
+        (title, sub)
     }
 
     // Updates
@@ -522,48 +572,57 @@ impl FlintApp {
 
     fn sidebar_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = self.pal;
+        let cmd_held = ui.input(|i| i.modifiers.command);
         let mut select = None;
         let mut close = None;
         ui.add_space(6.0);
         for i in 0..self.tabs.len() {
-            let (title, branch) = self.tab_label(i);
+            let (title, sub) = self.tab_label(i);
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click());
             let hovered = resp.hovered();
             let active = i == self.active;
+            let attention = self.tabs[i].attention;
             let painter = ui.painter();
+            let body = rect.shrink2(Vec2::new(6.0, 1.0));
             if active {
-                painter.rect_filled(rect.shrink2(Vec2::new(6.0, 1.0)), 6.0, pal.selected);
-                painter.rect_filled(
-                    Rect::from_min_size(rect.left_top() + Vec2::new(6.0, 10.0), Vec2::new(2.0, TAB_ROW - 20.0)),
-                    1.0,
-                    pal.accent,
-                );
+                painter.rect_filled(body, 8.0, pal.selected);
             } else if hovered {
-                painter.rect_filled(rect.shrink2(Vec2::new(6.0, 1.0)), 6.0, pal.hover);
+                painter.rect_filled(body, 8.0, pal.hover);
             }
-            let text_x = rect.left() + 16.0;
+            let x = rect.left() + 16.0;
             painter.text(
-                Pos2::new(text_x, rect.top() + 9.0),
+                Pos2::new(x, rect.top() + 10.0),
                 egui::Align2::LEFT_TOP,
                 &title,
                 FontId::proportional(13.0),
                 pal.text,
             );
-            if let Some(b) = branch {
+            if let Some(sub) = &sub {
                 painter.text(
-                    Pos2::new(text_x, rect.top() + 27.0),
+                    Pos2::new(x, rect.top() + 28.0),
                     egui::Align2::LEFT_TOP,
-                    &b,
+                    sub,
                     FontId::monospace(11.0),
                     pal.muted,
                 );
             }
-            if self.tabs[i].attention {
-                painter.circle_filled(Pos2::new(rect.right() - 18.0, rect.center().y), 4.0, pal.attention);
-            } else if hovered {
-                let x_rect = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0));
-                let x_resp = ui.interact(x_rect, Id::new(("close", i)), Sense::click());
+            // Right edge: the number while ⌘ is held (orange if this tab needs you), else
+            // the close mark on hover. The red dot sits just left of whichever is shown.
+            let slot = rect.right() - 14.0;
+            let showing = if cmd_held && i < 9 {
+                let color = if attention { pal.accent } else { pal.muted };
                 painter.text(
+                    Pos2::new(slot, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    (i + 1).to_string(),
+                    FontId::monospace(12.0),
+                    color,
+                );
+                true
+            } else if hovered {
+                let x_rect = Rect::from_center_size(Pos2::new(slot - 6.0, rect.center().y), Vec2::splat(16.0));
+                let x_resp = ui.interact(x_rect, Id::new(("close", i)), Sense::click());
+                ui.painter().text(
                     x_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "×",
@@ -573,6 +632,13 @@ impl FlintApp {
                 if x_resp.clicked() {
                     close = Some(i);
                 }
+                true
+            } else {
+                false
+            };
+            if attention {
+                let dot_x = if showing { slot - 22.0 } else { slot - 4.0 };
+                ui.painter().circle_filled(Pos2::new(dot_x, rect.center().y), 4.0, pal.attention);
             }
             if resp.clicked() && close.is_none() {
                 select = Some(i);
@@ -584,29 +650,11 @@ impl FlintApp {
         if let Some(i) = close {
             self.close_tab(i, ctx);
         }
-
-        // Footer
-        ui.with_layout(UiLayout::bottom_up(Align::LEFT), |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                if ui.add(egui::Button::new(RichText::new("New tab  ⌘T").color(pal.muted).size(12.0)).frame(false)).clicked() {
-                    self.new_tab(ctx);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                if ui.add(egui::Button::new(RichText::new("Settings  ⌘,").color(pal.muted).size(12.0)).frame(false)).clicked() {
-                    self.settings_open = true;
-                    self.feature("settings");
-                }
-            });
-        });
     }
 
     fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cell: Vec2, font: &FontId) {
         let pal = self.pal;
-        let Some(tab_index) = (!self.tabs.is_empty()).then_some(self.active) else { return };
+        let tab_index = self.active;
         let full = ui.available_rect_before_wrap();
         let area = full.shrink(PAD);
         let tab_layout = self.tabs[tab_index].layout.clone();
@@ -618,51 +666,65 @@ impl FlintApp {
 
         let painter = ui.painter_at(full);
         painter.rect_filled(full, 0.0, pal.bg);
-        let mut dividers = Vec::new();
-        tab_layout.dividers(area, &mut dividers);
-        render::draw_dividers(&painter, &dividers, &pal);
-
-        for (id, rect) in &rects {
-            let (cols, rows) = render::grid_fit(*rect, cell);
-            if let Some(pane) = self.panes.get_mut(id) {
-                pane.resize(cols, rows, (cell.x, cell.y));
-            }
-        }
 
         for (id, rect) in &rects {
             let is_focused = *id == focused;
-            if let Some(pane) = self.panes.get(id) {
-                render::draw_pane(&painter, pane, *rect, is_focused && ui.ctx().memory(|m| m.focused().is_none()), &pal, font, cell);
+            let card_bg = if is_focused { pal.pane_active } else { pal.pane_inactive };
+            painter.rect_filled(*rect, CARD_RADIUS, card_bg);
+            // A lone pane has no neighbour to tell apart, so it gets no outline.
+            if rects.len() > 1 {
+                if is_focused {
+                    render::focus_ring(&painter, *rect, CARD_RADIUS, &pal);
+                } else {
+                    painter.rect_stroke(rect.shrink(0.5), CARD_RADIUS, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                }
             }
-            if rects.len() > 1 && is_focused {
-                render::focus_ring(&painter, *rect, &pal);
+
+            let text_rect = rect.shrink(TEXT_INSET);
+            let (cols, rows) = render::grid_fit(text_rect, cell);
+            if let Some(pane) = self.panes.get_mut(id) {
+                pane.resize(cols, rows, (cell.x, cell.y));
+                render::draw_pane(&painter, pane, text_rect.min, &pal, font, cell);
+                if pane.exited {
+                    painter.text(
+                        rect.left_bottom() + Vec2::new(14.0, -12.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "Process ended. ⌘W closes this pane.",
+                        FontId::proportional(12.0),
+                        pal.muted,
+                    );
+                }
             }
+
             let resp = ui.interact(*rect, Id::new(("pane", *id)), Sense::click_and_drag());
-            let Some(pane) = self.panes.get(id) else { continue };
             if resp.clicked() || resp.drag_started() {
                 self.tabs[tab_index].focused = *id;
             }
             let pointer = resp.interact_pointer_pos();
+            let Some(pane) = self.panes.get_mut(id) else { continue };
             if resp.drag_started() {
                 if let Some(pos) = pointer {
                     let mut term = pane.term.lock();
                     let offset = term.grid().display_offset();
-                    let point = render::grid_point(pos, *rect, cell, pane.cols, pane.rows, offset);
+                    let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
                     term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
                     self.mouse_pane = Some(*id);
                 }
+                pane.paint.invalidate = true;
             } else if resp.dragged() && self.mouse_pane == Some(*id) {
                 if let Some(pos) = pointer {
                     let mut term = pane.term.lock();
                     let offset = term.grid().display_offset();
-                    let point = render::grid_point(pos, *rect, cell, pane.cols, pane.rows, offset);
+                    let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
                     if let Some(sel) = term.selection.as_mut() {
                         sel.update(point, Side::Right);
                     }
                 }
+                pane.paint.invalidate = true;
             }
             if resp.clicked() {
                 pane.term.lock().selection = None;
+                pane.paint.invalidate = true;
             }
             if resp.hovered() {
                 let delta = ctx.input(|i| i.raw_scroll_delta.y);
@@ -829,20 +891,17 @@ fn ago(ts: i64) -> String {
 
 impl eframe::App for FlintApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         let system_dark = ctx.system_theme() != Some(egui::Theme::Light);
         let dark = self.settings.theme.is_dark(system_dark);
         if dark != self.pal.dark {
             self.pal = Palette::new(dark);
         }
         let pal = self.pal;
-        let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-        visuals.panel_fill = pal.bg;
-        visuals.window_fill = pal.bg;
-        visuals.override_text_color = Some(pal.text);
-        visuals.selection.bg_fill = pal.selection;
-        visuals.widgets.hovered.bg_fill = pal.hover;
-        visuals.widgets.active.bg_fill = pal.selected;
-        ctx.set_visuals(visuals);
+        if self.applied_dark != Some(dark) {
+            self.applied_dark = Some(dark);
+            ctx.set_visuals(themed_visuals(dark, &pal));
+        }
 
         let font = FontId::monospace(self.settings.font_size);
         let cell = render::cell_size(ctx, &font);
@@ -880,15 +939,36 @@ impl eframe::App for FlintApp {
         self.settings_ui(ctx);
         self.update_offer_ui(ctx);
 
+        // The window title only changes when the tab does, not every frame.
         if !self.tabs.is_empty() {
             let (title, _) = self.tab_label(self.active);
-            ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Flint")));
+            let full = format!("{title} — Flint");
+            if full != self.last_title {
+                ctx.send_viewport_cmd(ViewportCommand::Title(full.clone()));
+                self.last_title = full;
+            }
         }
 
         self.telemetry.maybe_flush(false);
+        if self.profile.enabled() {
+            let (tabs, panes) = (self.tabs.len(), self.panes.len());
+            self.profile.frame(frame_start.elapsed(), tabs, panes);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.telemetry.maybe_flush(true);
     }
+}
+
+/// egui's own widgets follow the palette, so menus and dialogs match the window.
+fn themed_visuals(dark: bool, pal: &Palette) -> egui::Visuals {
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = pal.bg;
+    v.window_fill = pal.bg;
+    v.override_text_color = Some(pal.text);
+    v.selection.bg_fill = pal.selection;
+    v.widgets.hovered.bg_fill = pal.hover;
+    v.widgets.active.bg_fill = pal.selected;
+    v
 }

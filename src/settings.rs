@@ -44,6 +44,10 @@ impl Default for Settings {
 }
 
 pub fn config_dir() -> PathBuf {
+    // FLINT_CONFIG_DIR isolates benchmark runs from the user's settings.
+    if let Some(dir) = std::env::var_os("FLINT_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Flint")

@@ -1158,6 +1158,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui",
+ "libc",
  "semver",
  "serde",
  "serde_json",

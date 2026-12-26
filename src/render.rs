@@ -1,11 +1,20 @@
-//! Painting a terminal grid. Text is drawn in runs of same-style cells, positioned on the grid.
+//! Painting a terminal grid.
+//!
+//! Each row is laid out once and kept in a `PaintCache`. Only rows that alacritty reports as
+//! damaged are laid out again, so an idle pane costs a few draw calls, and a busy one costs
+//! the rows that changed.
+
+use std::sync::Arc;
 
 use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::selection::SelectionRange;
+use alacritty_terminal::term::TermDamage;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
+use alacritty_terminal::Term;
+use egui::{Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2};
 
-use crate::pane::Pane;
+use crate::pane::{Listener, Pane};
 use crate::theme::Palette;
 
 /// Cell size in points for a monospace font of this size.
@@ -24,53 +33,146 @@ pub fn grid_fit(rect: Rect, cell: Vec2) -> (usize, usize) {
     (cols, rows)
 }
 
+/// What a cached row depends on besides its own cells. A change here rebuilds every row.
 #[derive(PartialEq, Clone, Copy)]
-struct Style {
-    fg: Color32,
+struct Key {
+    cols: usize,
+    rows: usize,
+    offset: usize,
+    dark: bool,
+    font_px: u32,
+    cell: (u32, u32),
 }
 
-struct Run {
-    row: usize,
-    col: usize,
-    cells: usize,
-    text: String,
-    style: Style,
+#[derive(Default, Clone)]
+struct RowPaint {
+    /// Backgrounds, relative to the pane's text origin.
+    bgs: Vec<(Rect, Color32)>,
+    /// Text runs, relative to the pane's text origin.
+    texts: Vec<(Pos2, Arc<Galley>)>,
 }
 
-pub fn draw_pane(
+#[derive(Default)]
+pub struct PaintCache {
+    key: Option<Key>,
+    rows: Vec<RowPaint>,
+    dirty: Vec<bool>,
+    /// Set when something changed that alacritty does not report as damage (a selection drag).
+    pub invalidate: bool,
+}
+
+/// Paint one pane's text grid. `origin` is the top-left of the text area.
+pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette, font: &FontId, cell: Vec2) {
+    let (cols, rows) = (pane.cols, pane.rows);
+    let mut term = pane.term.lock();
+    let offset = term.grid().display_offset();
+    let key = Key {
+        cols,
+        rows,
+        offset,
+        dark: pal.dark,
+        font_px: font.size.to_bits(),
+        cell: (cell.x.to_bits(), cell.y.to_bits()),
+    };
+
+    let cache = &mut pane.paint;
+    if cache.key != Some(key) || cache.invalidate || cache.rows.len() != rows {
+        cache.key = Some(key);
+        cache.invalidate = false;
+        cache.rows = vec![RowPaint::default(); rows];
+        cache.dirty = vec![true; rows];
+    }
+    let damaged: Vec<usize> = match term.damage() {
+        TermDamage::Full => (0..rows).collect(),
+        TermDamage::Partial(lines) => lines.map(|d| d.line).collect(),
+    };
+    term.reset_damage();
+    for r in damaged {
+        if r < rows {
+            cache.dirty[r] = true;
+        }
+    }
+
+    let selection = term.selection.as_ref().and_then(|s| s.to_range(&term));
+    for r in 0..rows {
+        if cache.dirty[r] {
+            cache.dirty[r] = false;
+            cache.rows[r] = build_row(painter, &term, r, offset, cols, pal, font, cell, selection.as_ref());
+        }
+    }
+
+    // The cursor is drawn every frame: it moves without damaging the row it leaves.
+    let cursor = term.renderable_content().cursor;
+    drop(term);
+
+    for row in &cache.rows {
+        for (rect, color) in &row.bgs {
+            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
+        }
+        for (pos, galley) in &row.texts {
+            painter.galley(origin + pos.to_vec2(), galley.clone(), pal.text);
+        }
+    }
+
+    if cursor.shape != CursorShape::Hidden {
+        let row = cursor.point.line.0 + offset as i32;
+        if row >= 0 && (row as usize) < rows {
+            let r = cell_rect(origin, row as usize, cursor.point.column.0, 1, cell);
+            match cursor.shape {
+                CursorShape::Beam => painter.rect_filled(
+                    Rect::from_min_size(r.min, Vec2::new(2.0, r.height())),
+                    0.0,
+                    pal.accent,
+                ),
+                CursorShape::Underline => painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width(), 2.0)),
+                    0.0,
+                    pal.accent,
+                ),
+                _ => painter.rect_filled(r, 0.0, pal.accent.gamma_multiply(0.75)),
+            };
+        }
+    }
+}
+
+/// Rectangle of one cell, in screen space.
+fn cell_rect(origin: Pos2, row: usize, col: usize, width: usize, cell: Vec2) -> Rect {
+    Rect::from_min_size(
+        origin + Vec2::new(col as f32 * cell.x, row as f32 * cell.y),
+        Vec2::new(cell.x * width as f32, cell.y),
+    )
+}
+
+/// Lay out one viewport row: backgrounds per cell, text per run of same-coloured cells.
+#[allow(clippy::too_many_arguments)]
+fn build_row(
     painter: &Painter,
-    pane: &Pane,
-    rect: Rect,
-    focused: bool,
+    term: &Term<Listener>,
+    row: usize,
+    offset: usize,
+    cols: usize,
     pal: &Palette,
     font: &FontId,
     cell: Vec2,
-) {
-    painter.rect_filled(rect, 0.0, pal.term_bg());
-    let term = pane.term.lock();
-    let content = term.renderable_content();
-    let offset = content.display_offset as i32;
-    let origin = rect.min;
-    let cell_rect = |row: usize, col: usize, width: usize| {
-        Rect::from_min_size(
-            origin + Vec2::new(col as f32 * cell.x, row as f32 * cell.y),
-            Vec2::new(cell.x * width as f32, cell.y),
-        )
-    };
+    selection: Option<&SelectionRange>,
+) -> RowPaint {
+    let mut out = RowPaint::default();
+    let line = Line(row as i32 - offset as i32);
+    let grid = term.grid();
+    let top_left = |col: usize| Pos2::new(col as f32 * cell.x, row as f32 * cell.y);
 
-    let mut run: Option<Run> = None;
-    let flush = |run: &mut Option<Run>| {
-        if let Some(r) = run.take() {
-            let pos = origin + Vec2::new(r.col as f32 * cell.x, r.row as f32 * cell.y);
-            let galley = painter.layout_no_wrap(r.text, font.clone(), r.style.fg);
-            painter.galley(pos, galley, r.style.fg);
+    // A run: start column, text, colour, and how many cells it covers.
+    let mut run: Option<(usize, String, Color32, usize)> = None;
+    let flush = |run: &mut Option<(usize, String, Color32, usize)>, out: &mut RowPaint| {
+        if let Some((col, text, fg, _)) = run.take() {
+            let galley = painter.layout_no_wrap(text, font.clone(), fg);
+            out.texts.push((top_left(col), galley));
         }
     };
 
-    for indexed in content.display_iter {
-        let row = (indexed.point.line.0 + offset) as usize;
-        let col = indexed.point.column.0;
-        let c = indexed.cell;
+    for col in 0..cols {
+        let point = Point::new(line, Column(col));
+        let c = &grid[point];
         if c.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
@@ -87,85 +189,44 @@ pub fn draw_pane(
             fg = bg.unwrap_or(pal.term_bg());
             bg = new_bg;
         }
-        let selected = content.selection.is_some_and(|s| s.contains(indexed.point));
-        if selected {
+        if selection.is_some_and(|s| s.contains(point)) {
             bg = Some(pal.selection);
         }
         if let Some(bg) = bg {
-            painter.rect_filled(cell_rect(row, col, width), 0.0, bg);
+            out.bgs.push((cell_rect(Pos2::ZERO, row, col, width, cell), bg));
         }
 
-        let blank = c.c == ' ' || c.c == '\0';
-        if blank {
-            flush(&mut run);
+        if c.c == ' ' || c.c == '\0' {
+            flush(&mut run, &mut out);
             continue;
         }
-        let style = Style { fg };
         let continues = run
             .as_ref()
-            .is_some_and(|r| r.row == row && r.col + r.cells == col && r.style == style);
+            .is_some_and(|(start, _, color, n)| *color == fg && start + n == col);
         if !continues {
-            flush(&mut run);
-            run = Some(Run { row, col, cells: 0, text: String::new(), style });
+            flush(&mut run, &mut out);
+            run = Some((col, String::new(), fg, 0));
         }
-        if let Some(r) = run.as_mut() {
-            r.text.push(c.c);
-            r.cells += width;
+        if let Some((_, text, _, n)) = run.as_mut() {
+            text.push(c.c);
+            *n += width;
         }
         if wide {
-            flush(&mut run);
+            flush(&mut run, &mut out);
         }
     }
-    flush(&mut run);
-
-    // Cursor
-    if focused && content.cursor.shape != CursorShape::Hidden {
-        let p = content.cursor.point;
-        let row = (p.line.0 + offset) as usize;
-        let col = p.column.0;
-        let r = cell_rect(row, col, 1);
-        match content.cursor.shape {
-            CursorShape::Beam => painter.rect_filled(
-                Rect::from_min_size(r.min, Vec2::new(2.0, r.height())),
-                0.0,
-                pal.accent,
-            ),
-            CursorShape::Underline => painter.rect_filled(
-                Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width(), 2.0)),
-                0.0,
-                pal.accent,
-            ),
-            _ => painter.rect_filled(r, 0.0, pal.accent.gamma_multiply(0.75)),
-        };
-    }
-
-    drop(term);
-
-    if pane.exited {
-        painter.text(
-            rect.left_bottom() + Vec2::new(12.0, -10.0),
-            Align2::LEFT_BOTTOM,
-            "Process ended. ⌘W closes this pane.",
-            FontId::proportional(12.0),
-            pal.muted,
-        );
-    }
+    flush(&mut run, &mut out);
+    out
 }
 
-/// Divider lines between panes.
-pub fn draw_dividers(painter: &Painter, rects: &[Rect], pal: &Palette) {
-    for r in rects {
-        painter.rect_filled(*r, 0.0, pal.border);
-    }
-}
-
-pub fn focus_ring(painter: &Painter, rect: Rect, pal: &Palette) {
-    painter.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
+/// Accent outline around the focused pane.
+pub fn focus_ring(painter: &Painter, rect: Rect, radius: f32, pal: &Palette) {
+    painter.rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
 }
 
 /// Grid point under a screen position.
-pub fn grid_point(pos: Pos2, rect: Rect, cell: Vec2, cols: usize, rows: usize, display_offset: usize) -> Point {
-    let col = ((pos.x - rect.left()) / cell.x).floor().clamp(0.0, (cols - 1) as f32) as usize;
-    let row = ((pos.y - rect.top()) / cell.y).floor().clamp(0.0, (rows - 1) as f32) as i32;
+pub fn grid_point(pos: Pos2, origin: Pos2, cell: Vec2, cols: usize, rows: usize, display_offset: usize) -> Point {
+    let col = ((pos.x - origin.x) / cell.x).floor().clamp(0.0, (cols - 1) as f32) as usize;
+    let row = ((pos.y - origin.y) / cell.y).floor().clamp(0.0, (rows - 1) as f32) as i32;
     Point::new(Line(row - display_offset as i32), Column(col))
 }

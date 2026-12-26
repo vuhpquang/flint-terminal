@@ -14,6 +14,7 @@ use alacritty_terminal::term::Config;
 use alacritty_terminal::{Term, tty};
 
 use crate::layout::PaneId;
+use crate::render::PaintCache;
 
 /// Forwards terminal events to the UI thread, tagged with the pane id.
 #[derive(Clone)]
@@ -60,6 +61,15 @@ pub struct Pane {
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
     pub exited: bool,
+    /// Name of the program running in the foreground, if it is not the shell.
+    pub program: Option<String>,
+    /// Raw fd of the PTY master, to ask which process group is in the foreground.
+    pub master_fd: std::os::fd::RawFd,
+    /// Cached rows of the grid, see `render::PaintCache`.
+    pub paint: PaintCache,
+    /// When the shell was started, and whether its first output has arrived (profiling).
+    pub spawned: std::time::Instant,
+    pub got_output: bool,
 }
 
 impl Pane {
@@ -74,7 +84,7 @@ impl Pane {
         let listener = Listener { id, tx, ctx };
         let term = Term::new(
             Config {
-                scrolling_history: 10_000,
+                scrolling_history: 5_000,
                 ..Config::default()
             },
             &Dims { cols, rows },
@@ -94,6 +104,7 @@ impl Pane {
         };
         let pty = tty::new(&options, window_size, id)?;
         let pid = pty.child().id();
+        let master_fd = std::os::fd::AsRawFd::as_raw_fd(pty.file());
         let term = Arc::new(FairMutex::new(term));
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let notifier = Notifier(event_loop.channel());
@@ -108,6 +119,11 @@ impl Pane {
             title: None,
             cwd: cwd.map(Path::to_path_buf),
             exited: false,
+            program: None,
+            master_fd,
+            paint: PaintCache::default(),
+            spawned: std::time::Instant::now(),
+            got_output: false,
         })
     }
 

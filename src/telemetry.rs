@@ -36,7 +36,8 @@ impl Telemetry {
 
     /// Queue an event. `enabled` is the user's switch; when off, nothing is kept.
     pub fn record(&mut self, enabled: bool, name: &str, props: Value) {
-        if !enabled || self.queue.len() >= 500 {
+        // Benchmark runs never report.
+        if !enabled || self.queue.len() >= 500 || std::env::var_os("FLINT_NO_TELEMETRY").is_some() {
             return;
         }
         self.queue.push(json!({ "name": name, "at": iso_now(), "props": props }));
