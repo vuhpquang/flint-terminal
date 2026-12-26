@@ -9,7 +9,18 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Node {
     Pane { cwd: Option<String> },
-    Split { vertical: bool, a: Box<Node>, b: Box<Node> },
+    Split {
+        vertical: bool,
+        /// Share of `a`; sessions saved before resizing had none, so they get half.
+        #[serde(default = "half")]
+        ratio: f32,
+        a: Box<Node>,
+        b: Box<Node>,
+    },
+}
+
+fn half() -> f32 {
+    crate::layout::HALF
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +61,21 @@ impl Session {
                 let _ = std::fs::write(path(), &json);
             }
             *last = json;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_without_ratio_restores_as_half() {
+        let json = r#"{"kind":"split","vertical":true,"a":{"kind":"pane","cwd":null},"b":{"kind":"pane","cwd":null}}"#;
+        let node: Node = serde_json::from_str(json).expect("old session parses");
+        match node {
+            Node::Split { ratio, .. } => assert_eq!(ratio, 0.5),
+            Node::Pane { .. } => panic!("expected a split"),
         }
     }
 }

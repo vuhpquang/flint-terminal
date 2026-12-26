@@ -381,10 +381,11 @@ impl FlintApp {
                 leaves.push(id);
                 Layout::Leaf(id)
             }
-            Node::Split { vertical, a, b } => {
+            Node::Split { vertical, ratio, a, b } => {
                 let a = self.declare_layout(a, leaves);
                 let b = self.declare_layout(b, leaves);
-                Layout::Split { vertical: *vertical, a: Box::new(a), b: Box::new(b) }
+                let ratio = if ratio.is_finite() { ratio.clamp(0.05, 0.95) } else { 0.5 };
+                Layout::Split { vertical: *vertical, ratio, a: Box::new(a), b: Box::new(b) }
             }
         }
     }
@@ -412,8 +413,9 @@ impl FlintApp {
             Layout::Leaf(id) => Node::Pane {
                 cwd: self.cwd_for(*id).map(|c| c.to_string_lossy().into_owned()),
             },
-            Layout::Split { vertical, a, b } => Node::Split {
+            Layout::Split { vertical, ratio, a, b } => Node::Split {
                 vertical: *vertical,
+                ratio: *ratio,
                 a: Box::new(self.node_of(a)),
                 b: Box::new(self.node_of(b)),
             },
@@ -1333,6 +1335,30 @@ impl FlintApp {
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.mouse_pane = None;
         }
+        // Dividers between panes: drag the gap to move the edge. The drag changes the split's
+        // ratio in the layout; the next frame paints the new sizes.
+        if rects.len() > 1 {
+            for divider in tab_layout.dividers(area) {
+                let resp = ui.interact(divider.gap, Id::new(("divider", tab_index, divider.index)), Sense::drag());
+                let active = resp.hovered() || resp.dragged();
+                if active {
+                    let icon = if divider.vertical { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical };
+                    ctx.set_cursor_icon(icon);
+                    let line = if divider.vertical {
+                        Rect::from_center_size(divider.gap.center(), Vec2::new(2.0, divider.gap.height() - 12.0))
+                    } else {
+                        Rect::from_center_size(divider.gap.center(), Vec2::new(divider.gap.width() - 12.0, 2.0))
+                    };
+                    painter.rect_filled(line, 1.0, pal.accent);
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    let delta = if divider.vertical { d.x } else { d.y };
+                    self.tabs[tab_index].layout.resize_split(divider.index, divider.area, delta);
+                }
+            }
+        }
+
         if let Some(id) = pane_to_close {
             self.tabs[tab_index].focused = id;
             self.close_pane(ctx);

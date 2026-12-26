@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Split panes: drag the divider between two panes to resize them. The sizes are kept across restarts.
+
 ## 0.2.0
 
 - Windows (x86_64): a zip and a one-line PowerShell installer.
