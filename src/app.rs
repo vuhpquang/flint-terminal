@@ -20,6 +20,7 @@ use crate::keys::key_bytes;
 use crate::layout::{Layout, PaneId, neighbour};
 use crate::pane::{Pane, PaneOpts};
 use crate::fonts;
+use crate::session::{Node, Session, TabState};
 use crate::settings::CursorChoice;
 use alacritty_terminal::index::{Column, Line, Point};
 use crate::widgets;
@@ -30,7 +31,7 @@ use crate::settings::Settings;
 use crate::telemetry::Telemetry;
 use crate::theme::{Palette, ThemeMode};
 use crate::updater::{self, InstallError, Release};
-use crate::util::{cwd_of, foreground_program, git_branch, now_secs, short_name};
+use crate::util::{cwd_of, foreground_program, git_branch, now_secs, shell_of, short_name};
 
 const PAD: f32 = 8.0;
 const CARD_RADIUS: f32 = 10.0;
@@ -117,6 +118,11 @@ pub struct FlintApp {
     tab_menu: Option<(usize, Pos2)>,
     /// Right-click menu of a terminal pane: the pane and where it opened.
     pane_menu: Option<(PaneId, Pos2)>,
+    /// Last session written to disk, so it is only rewritten when it changes.
+    last_session_json: String,
+    last_session_check: Instant,
+    /// Mouse button held down while the app in a pane asked for mouse reports.
+    mouse_button: Option<u8>,
     /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
     font_db: Option<fontdb::Database>,
     font_picker: bool,
@@ -179,6 +185,9 @@ impl FlintApp {
             settings_page: SettingsPage::General,
             tab_menu: None,
             pane_menu: None,
+            last_session_json: String::new(),
+            last_session_check: Instant::now(),
+            mouse_button: None,
             font_db: None,
             font_picker: false,
             started_at: Instant::now(),
@@ -191,7 +200,10 @@ impl FlintApp {
             app.font_db = Some(fonts::load_database());
         }
         install_fonts(&cc.egui_ctx, &app.settings.font_family, app.font_db.as_ref());
-        app.new_tab_in(&cc.egui_ctx, None);
+        match Session::load() {
+            Some(session) => app.restore(&cc.egui_ctx, session),
+            None => app.new_tab_in(&cc.egui_ctx, None),
+        }
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
         app.bench_setup(&cc.egui_ctx);
@@ -230,9 +242,143 @@ impl FlintApp {
         }
     }
 
+    /// The folder of the focused pane, read now (not at the last probe), so a new tab opens where
+    /// the user just cd'ed to.
     fn focused_cwd(&self) -> Option<PathBuf> {
         let tab = self.tabs.get(self.active)?;
-        self.panes.get(&tab.focused)?.cwd.clone()
+        let pane = self.panes.get(&tab.focused)?;
+        cwd_of(shell_of(pane.pid)).or_else(|| pane.cwd.clone())
+    }
+
+    /// Recreate the tabs and panes of a saved session.
+    fn restore(&mut self, ctx: &egui::Context, session: Session) {
+        for tab in session.tabs {
+            let mut leaves = Vec::new();
+            let Some(layout) = self.build_layout(ctx, &tab.layout, &mut leaves) else { continue };
+            let Some(focused) = leaves.get(tab.focused).or(leaves.first()).copied() else { continue };
+            self.tabs.push(Tab { custom_title: tab.title, layout, focused, attention: false });
+        }
+        if self.tabs.is_empty() {
+            self.new_tab_in(ctx, None);
+        } else {
+            self.active = session.active.min(self.tabs.len() - 1);
+        }
+    }
+
+    fn build_layout(&mut self, ctx: &egui::Context, node: &Node, leaves: &mut Vec<PaneId>) -> Option<Layout> {
+        match node {
+            Node::Pane { cwd } => {
+                let dir = cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
+                let id = self.spawn_pane(ctx, dir)?;
+                leaves.push(id);
+                Some(Layout::Leaf(id))
+            }
+            Node::Split { vertical, a, b } => {
+                let a = self.build_layout(ctx, a, leaves)?;
+                let b = self.build_layout(ctx, b, leaves)?;
+                Some(Layout::Split { vertical: *vertical, a: Box::new(a), b: Box::new(b) })
+            }
+        }
+    }
+
+    /// The current tabs as they would be restored.
+    fn snapshot(&self) -> Session {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let mut leaves = Vec::new();
+                t.layout.panes(&mut leaves);
+                TabState {
+                    title: t.custom_title.clone(),
+                    layout: self.node_of(&t.layout),
+                    focused: leaves.iter().position(|id| *id == t.focused).unwrap_or(0),
+                }
+            })
+            .collect();
+        Session { tabs, active: self.active }
+    }
+
+    fn node_of(&self, layout: &Layout) -> Node {
+        match layout {
+            Layout::Leaf(id) => Node::Pane {
+                cwd: self.panes.get(id).and_then(|p| p.cwd.as_ref()).map(|c| c.to_string_lossy().into_owned()),
+            },
+            Layout::Split { vertical, a, b } => Node::Split {
+                vertical: *vertical,
+                a: Box::new(self.node_of(a)),
+                b: Box::new(self.node_of(b)),
+            },
+        }
+    }
+
+    /// Send mouse events to the program in a pane that asked for them (Claude Code, vim, ...).
+    /// Encoded as SGR when the program asked for SGR, otherwise as the classic X10 form.
+    fn mouse_report(&mut self, ctx: &egui::Context, id: PaneId, rect: Rect, origin: Pos2, cell: Vec2) {
+        let events = ctx.input(|i| i.events.clone());
+        let hover = ctx.input(|i| i.pointer.hover_pos());
+        let Some(pane) = self.panes.get(&id) else { return };
+        let (sgr, drag, motion) = {
+            let term = pane.term.lock();
+            let mode = term.mode();
+            (
+                mode.contains(TermMode::SGR_MOUSE),
+                mode.contains(TermMode::MOUSE_DRAG),
+                mode.contains(TermMode::MOUSE_MOTION),
+            )
+        };
+        let (cols, rows) = (pane.cols, pane.rows);
+        let cell_at = |pos: Pos2| -> (usize, usize) {
+            let col = ((pos.x - origin.x) / cell.x).floor().max(0.0) as usize;
+            let row = ((pos.y - origin.y) / cell.y).floor().max(0.0) as usize;
+            (col.min(cols - 1), row.min(rows - 1))
+        };
+        let mut out = Vec::new();
+        for event in events {
+            match event {
+                Event::PointerButton { pos, button, pressed, .. } if rect.contains(pos) => {
+                    let code = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Middle => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    };
+                    let (c, r) = cell_at(pos);
+                    self.mouse_button = pressed.then_some(code);
+                    push_mouse(&mut out, sgr, code, c, r, pressed);
+                }
+                Event::PointerMoved(pos) if rect.contains(pos) => {
+                    if let Some(code) = self.mouse_button {
+                        if drag || motion {
+                            let (c, r) = cell_at(pos);
+                            push_mouse(&mut out, sgr, 32 + code, c, r, true);
+                        }
+                    }
+                }
+                Event::MouseWheel { delta, .. } => {
+                    if let Some(pos) = hover.filter(|p| rect.contains(*p)) {
+                        let (c, r) = cell_at(pos);
+                        let lines = (delta.y / cell.y).abs().round().min(5.0) as usize;
+                        let code = if delta.y > 0.0 { 64 } else { 65 };
+                        for _ in 0..lines {
+                            push_mouse(&mut out, sgr, code, c, r, true);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !out.is_empty() {
+            if let Some(pane) = self.panes.get(&id) {
+                pane.write(&out);
+            }
+        }
+    }
+
+    /// Write the session when it changed (checked every couple of seconds), and on quit.
+    fn save_session(&mut self) {
+        let session = self.snapshot();
+        session.save_if_changed(&mut self.last_session_json);
     }
 
     fn new_tab_in(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) {
@@ -414,9 +560,11 @@ impl FlintApp {
                 let probes = input
                     .into_iter()
                     .map(|(pane, pid, fd)| {
-                        let cwd = cwd_of(pid);
+                        // The shell is the login process's child; its folder changes with `cd`.
+                        let shell = shell_of(pid);
+                        let cwd = cwd_of(shell);
                         let branch = cwd.as_deref().and_then(git_branch);
-                        let program = foreground_program(fd, pid);
+                        let program = foreground_program(fd, shell);
                         Probe { pane, cwd, branch, program }
                     })
                     .collect();
@@ -828,6 +976,13 @@ impl FlintApp {
                     self.pane_menu = Some((*id, p));
                 }
             }
+            // A program that asked for mouse reports gets the mouse; Shift keeps selection for us.
+            let mouse_mode = self.panes.get(id).is_some_and(|p| p.term.lock().mode().intersects(TermMode::MOUSE_MODE))
+                && !ctx.input(|i| i.modifiers.shift);
+            if mouse_mode {
+                self.mouse_report(ctx, *id, *rect, text_rect.min, cell);
+                continue;
+            }
             let pointer = resp.interact_pointer_pos();
             let Some(pane) = self.panes.get_mut(id) else { continue };
             if resp.drag_started() {
@@ -873,7 +1028,7 @@ impl FlintApp {
             return;
         }
         let pal = self.pal;
-        let size = Vec2::new(680.0, 480.0);
+        let size = Vec2::new(780.0, 540.0);
         let mut changed = false;
         let mut font_changed = false;
         let mut check_now = false;
@@ -1030,7 +1185,7 @@ impl FlintApp {
                     }
                     ui.add_space(8.0);
                     widgets::card(ui, pal, |ui| {
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
                             for name in &families {
                                 if widgets::list_item(ui, pal, name, *name == current).clicked() {
                                     self.settings.font_family = name.clone();
@@ -1436,6 +1591,10 @@ impl eframe::App for FlintApp {
             }
         }
 
+        if self.last_session_check.elapsed() >= Duration::from_secs(2) {
+            self.last_session_check = Instant::now();
+            self.save_session();
+        }
         self.telemetry.maybe_flush(false);
         if self.profile.enabled() {
             let (tabs, panes) = (self.tabs.len(), self.panes.len());
@@ -1444,6 +1603,7 @@ impl eframe::App for FlintApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
         self.telemetry.maybe_flush(true);
     }
 }
@@ -1521,4 +1681,19 @@ fn section_label(ui: &mut egui::Ui, pal: &Palette, text: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(text).size(11.0).color(pal.muted));
     ui.add_space(6.0);
+}
+
+/// One mouse report. SGR: `CSI < code ; col ; row M|m`. X10: `CSI M` with bytes offset by 32
+/// (release is code 3). Coordinates are 0-based here and 1-based on the wire.
+fn push_mouse(out: &mut Vec<u8>, sgr: bool, code: u8, col: usize, row: usize, pressed: bool) {
+    if sgr {
+        let end = if pressed { 'M' } else { 'm' };
+        out.extend_from_slice(format!("\x1b[<{code};{};{}{end}", col + 1, row + 1).as_bytes());
+    } else {
+        let code = if pressed { code } else { 3 };
+        // X10 can only address 223 columns and rows; beyond that, the report is dropped.
+        if col < 222 && row < 222 {
+            out.extend_from_slice(&[0x1b, b'[', b'M', 32 + code, 32 + col as u8 + 1, 32 + row as u8 + 1]);
+        }
+    }
 }

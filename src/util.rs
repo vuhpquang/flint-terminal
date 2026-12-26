@@ -152,6 +152,18 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// The shell of a pane: the pane's process, or the child it forked.
+pub fn shell_of(pane_pid: u32) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        native::first_child(pane_pid).unwrap_or(pane_pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pane_pid
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::ffi::{CStr, c_int, c_void};
@@ -159,6 +171,7 @@ mod native {
 
     // libproc, from libSystem. No process is spawned: this is a kernel query.
     unsafe extern "C" {
+        fn proc_listchildpids(ppid: c_int, buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     }
@@ -169,6 +182,17 @@ mod native {
     /// The current directory's path starts after its 152-byte `vnode_info`.
     const CWD_PATH_OFFSET: usize = 152;
     const MAXPATHLEN: usize = 1024;
+
+    /// The first child process of `pid`: the shell, when `login` forks it instead of replacing itself.
+    pub fn first_child(pid: u32) -> Option<u32> {
+        let mut buf = [0 as c_int; 32];
+        // SAFETY: the kernel writes at most the buffer's bytes of pids.
+        let n = unsafe { proc_listchildpids(pid as c_int, buf.as_mut_ptr() as *mut c_void, (buf.len() * 4) as c_int) };
+        if n <= 0 {
+            return None;
+        }
+        buf.iter().find(|p| **p > 0).map(|p| *p as u32)
+    }
 
     pub fn cwd(pid: u32) -> Option<PathBuf> {
         let mut buf = vec![0u8; VNODE_PATH_INFO_LEN];
@@ -198,5 +222,25 @@ mod native {
             return None;
         }
         CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok().map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    #[test]
+    fn shell_of_finds_a_forked_child() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let me = std::process::id();
+        // Our own children are found from our pid; the child is the first pid listed.
+        let found = super::shell_of(me);
+        child.kill().ok();
+        child.wait().ok();
+        assert_ne!(found, me, "a child of this process should be found");
+    }
+
+    #[test]
+    fn cwd_of_reads_this_process_directory() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(super::cwd_of(std::process::id()).as_deref(), Some(here.as_path()));
     }
 }

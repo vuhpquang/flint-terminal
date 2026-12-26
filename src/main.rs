@@ -7,6 +7,7 @@ mod layout;
 mod pane;
 mod profile;
 mod render;
+mod session;
 mod settings;
 mod telemetry;
 mod theme;
