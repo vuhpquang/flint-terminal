@@ -33,11 +33,13 @@ URL="$(printf '%s' "$JSON" | grep -o '"browser_download_url": *"[^"]*linux-x86_6
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-echo "Downloading $(basename "$URL")..."
-curl -fsSL -o "$WORK/flint.tar.gz" "$URL"
-curl -fsSL -o "$WORK/flint.tar.gz.sha256" "${URL}.sha256"
-(cd "$WORK" && sha256sum -c flint.tar.gz.sha256 >/dev/null) || { echo "Checksum does not match. Nothing installed." >&2; exit 1; }
-tar -xzf "$WORK/flint.tar.gz" -C "$WORK"
+# Keep the file's own name: the .sha256 file names it.
+FILE="$(basename "$URL")"
+echo "Downloading $FILE..."
+curl -fsSL -o "$WORK/$FILE" "$URL"
+curl -fsSL -o "$WORK/$FILE.sha256" "${URL}.sha256"
+(cd "$WORK" && sha256sum -c "$FILE.sha256" >/dev/null) || { echo "Checksum does not match. Nothing installed." >&2; exit 1; }
+tar -xzf "$WORK/$FILE" -C "$WORK"
 SRC="$(find "$WORK" -mindepth 1 -maxdepth 1 -type d | head -1)"
 
 install -d "$PREFIX/bin" "$PREFIX/share/applications" "$PREFIX/share/icons/hicolor/256x256/apps"
