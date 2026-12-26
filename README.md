@@ -47,8 +47,11 @@ scripts/bundle.sh 0.1.0   # dist/Flint.app
 
 ## Platforms
 
-macOS 13+ first. Linux (Ubuntu) and Windows come after; the terminal core and UI are cross-platform,
-the working-directory lookup and the bundle are macOS-specific for now.
+macOS 13+ is the main platform. Linux x86_64 (Ubuntu 22.04 and later) builds in GitHub Actions
+(`.github/workflows/linux.yml`) as `flint-X.Y.Z-linux-x86_64.tar.gz`: unpack it and run `./flint`, or
+copy `flint.desktop` and `flint.png` into `~/.local/share` to get a launcher entry. On Linux, updates
+open the release page instead of installing in place. Windows comes later (no working-directory lookup
+or link opening there yet).
 
 ## License
 
