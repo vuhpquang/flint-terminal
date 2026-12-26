@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions as GridDimensions, Scroll};
 use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
@@ -123,6 +123,8 @@ pub struct FlintApp {
     last_session_check: Instant,
     /// Mouse button held down while the app in a pane asked for mouse reports.
     mouse_button: Option<u8>,
+    /// The confirmation shown before the last tab (and so Flint) closes.
+    quit_prompt: bool,
     /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
     font_db: Option<fontdb::Database>,
     font_picker: bool,
@@ -188,6 +190,7 @@ impl FlintApp {
             last_session_json: String::new(),
             last_session_check: Instant::now(),
             mouse_button: None,
+            quit_prompt: false,
             font_db: None,
             font_picker: false,
             started_at: Instant::now(),
@@ -206,6 +209,11 @@ impl FlintApp {
         }
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
+        app.quit_prompt = std::env::var_os("FLINT_SHOW_QUIT").is_some();
+        app.font_picker = std::env::var_os("FLINT_SHOW_FONTS").is_some();
+        if app.font_picker {
+            app.font_db = Some(fonts::load_database());
+        }
         app.bench_setup(&cc.egui_ctx);
         app
     }
@@ -455,6 +463,11 @@ impl FlintApp {
     }
 
     fn close_tab(&mut self, index: usize, ctx: &egui::Context) {
+        // The last tab closes Flint: ask first.
+        if self.tabs.len() == 1 {
+            self.quit_prompt = true;
+            return;
+        }
         let tab = self.tabs.remove(index);
         let mut ids = Vec::new();
         tab.layout.panes(&mut ids);
@@ -462,6 +475,7 @@ impl FlintApp {
             self.panes.remove(&id);
         }
         if self.tabs.is_empty() {
+            self.quit_prompt = false;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -702,6 +716,28 @@ impl FlintApp {
         if consume(ctx, sc(cmd_shift, Key::D)) {
             self.split(ctx, false);
         }
+        if consume(ctx, sc(cmd, Key::Plus)) || consume(ctx, sc(cmd, Key::Equals)) {
+            self.settings.font_size = (self.settings.font_size + 1.0).min(32.0);
+            self.settings.save();
+        }
+        if consume(ctx, sc(cmd, Key::Minus)) {
+            self.settings.font_size = (self.settings.font_size - 1.0).max(8.0);
+            self.settings.save();
+        }
+        if consume(ctx, sc(cmd, Key::Num0)) {
+            self.settings.font_size = 13.0;
+            self.settings.save();
+        }
+        if consume(ctx, sc(cmd, Key::A)) {
+            self.select_all_focused();
+        }
+        if consume(ctx, sc(cmd, Key::Q)) {
+            self.quit_prompt = true;
+        }
+        if consume(ctx, sc(Modifiers::COMMAND | Modifiers::CTRL, Key::F)) {
+            let full = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
+        }
         if consume(ctx, sc(cmd, Key::K)) {
             self.clear_focused();
         }
@@ -759,6 +795,10 @@ impl FlintApp {
         let focused = tab.focused;
         let Some(pane) = self.panes.get(&focused) else { return };
         let app_cursor = pane.term.lock().mode().contains(TermMode::APP_CURSOR);
+        // Typing goes to the bottom of the output, as in every terminal.
+        if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_))) {
+            pane.term.lock().scroll_display(Scroll::Bottom);
+        }
         for event in events {
             match event {
                 Event::Key { key, pressed: true, modifiers, .. } => {
@@ -767,6 +807,8 @@ impl FlintApp {
                     }
                 }
                 Event::Text(text) => pane.write(text.as_bytes()),
+                // Input methods (Telex, Unikey, …) deliver the finished text as a commit.
+                Event::Ime(egui::ImeEvent::Commit(text)) => pane.write(text.as_bytes()),
                 Event::Paste(text) => {
                     let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
                     if bracketed {
@@ -903,6 +945,21 @@ impl FlintApp {
             let name = self.rename_buf.trim();
             self.tabs[i].custom_title = (!name.is_empty()).then(|| name.to_string());
         }
+    }
+
+    /// ⌘A: select the whole scrollback and screen of the focused pane.
+    fn select_all_focused(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(pane) = self.panes.get(&tab.focused) else { return };
+        let mut term = pane.term.lock();
+        let top = term.grid().topmost_line();
+        let bottom = term.grid().bottommost_line();
+        let last = Column(pane.cols.saturating_sub(1));
+        let mut sel = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
+        sel.update(Point::new(bottom, last), Side::Right);
+        term.selection = Some(sel);
+        drop(term);
+        self.panes.get_mut(&tab.focused).map(|p| p.paint.invalidate = true);
     }
 
     /// ⌘K: clear the scrollback and the screen; the shell redraws its prompt at the top.
@@ -1185,7 +1242,11 @@ impl FlintApp {
                     }
                     ui.add_space(8.0);
                     widgets::card(ui, pal, |ui| {
-                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(340.0)
+                            .min_scrolled_height(340.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                             for name in &families {
                                 if widgets::list_item(ui, pal, name, *name == current).clicked() {
                                     self.settings.font_family = name.clone();
@@ -1300,6 +1361,59 @@ impl FlintApp {
             }
         }
         let _ = ctx;
+    }
+
+    /// The confirmation before the last tab closes, which closes Flint.
+    fn quit_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.quit_prompt {
+            return;
+        }
+        let pal = self.pal;
+        let mut confirm = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Area::new(Id::new("quit-backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+                if resp.clicked() {
+                    cancel = true;
+                }
+            });
+        egui::Area::new(Id::new("quit-dialog"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(RichText::new("Đóng Flint?").size(17.0).color(pal.text).strong());
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Đây là tab cuối cùng. Flint sẽ đóng, và lần mở sau sẽ khôi phục các tab này.").size(12.5).color(pal.muted));
+                        ui.add_space(16.0);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, &pal, "Đóng Flint", true).clicked() {
+                                confirm = true;
+                            }
+                            ui.add_space(8.0);
+                            if widgets::button(ui, &pal, "Hủy", true).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+        if confirm {
+            self.quit_prompt = false;
+            self.save_session();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if cancel {
+            self.quit_prompt = false;
+        }
     }
 
     /// The terminal's right-click menu: copy, paste, split, close, rename, clear.
@@ -1577,6 +1691,7 @@ impl eframe::App for FlintApp {
             });
 
         self.tab_menu_ui(ctx);
+        self.quit_dialog_ui(ctx);
         self.pane_menu_ui(ctx);
         self.settings_ui(ctx);
         self.update_offer_ui(ctx);
