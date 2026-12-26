@@ -61,7 +61,7 @@ impl Palette {
                 track: rgb(0x26262C),
                 sidebar: rgb(0x18181B),
                 text: rgb(0xE8E8EA),
-                muted: rgb(0x8E8E96),
+                muted: rgb(0x9E9EA7),
                 border: rgb(0x26262B),
                 hover: rgb(0x222227),
                 selected: rgb(0x2C2C33),

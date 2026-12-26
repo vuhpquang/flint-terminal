@@ -19,7 +19,9 @@ use serde_json::json;
 use crate::keys::key_bytes;
 use crate::layout::{Layout, PaneId, neighbour};
 use crate::pane::{Pane, PaneOpts};
-use crate::settings::{CursorChoice, FontChoice};
+use crate::fonts;
+use crate::settings::CursorChoice;
+use alacritty_terminal::index::{Column, Line, Point};
 use crate::widgets;
 use alacritty_terminal::vte::ansi::CursorShape;
 use crate::profile::Profile;
@@ -102,6 +104,9 @@ pub struct FlintApp {
     settings_page: SettingsPage,
     /// Right-click menu of a tab: the tab and where it opened.
     tab_menu: Option<(usize, Pos2)>,
+    /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
+    font_db: Option<fontdb::Database>,
+    font_picker: bool,
     started_at: Instant,
     test_cleared: bool,
     rename_buf: String,
@@ -160,13 +165,18 @@ impl FlintApp {
             renaming: None,
             settings_page: SettingsPage::General,
             tab_menu: None,
+            font_db: None,
+            font_picker: false,
             started_at: Instant::now(),
             test_cleared: false,
             rename_buf: String::new(),
             rename_focus: false,
             last_title: String::new(),
         };
-        install_fonts(&cc.egui_ctx, app.settings.font);
+        if !app.settings.font_family.is_empty() && app.settings.font_family != fonts::BUNDLED {
+            app.font_db = Some(fonts::load_database());
+        }
+        install_fonts(&cc.egui_ctx, &app.settings.font_family, app.font_db.as_ref());
         app.new_tab_in(&cc.egui_ctx, None);
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
@@ -743,6 +753,8 @@ impl FlintApp {
             let grid = term.grid_mut();
             grid.clear_viewport::<alacritty_terminal::vte::ansi::Color>();
             grid.clear_history();
+            // The cursor goes to the top-left, where the prompt is redrawn.
+            grid.cursor.point = Point::new(Line(0), Column(0));
         }
         pane.paint.invalidate = true;
         // Ctrl+L: the shell redraws its prompt at the top of the empty screen.
@@ -925,7 +937,10 @@ impl FlintApp {
             self.settings_open = false;
         }
         if font_changed {
-            install_fonts(ctx, self.settings.font);
+            if self.font_db.is_none() && self.settings.font_family != fonts::BUNDLED && !self.settings.font_family.is_empty() {
+                self.font_db = Some(fonts::load_database());
+            }
+            install_fonts(ctx, &self.settings.font_family, self.font_db.as_ref());
             changed = true;
         }
         if changed {
@@ -950,22 +965,20 @@ impl FlintApp {
         match self.settings_page {
             SettingsPage::General => {
                 section_label(ui, pal, "FONT");
+                let current = if self.settings.font_family.is_empty() {
+                    fonts::BUNDLED.to_string()
+                } else {
+                    self.settings.font_family.clone()
+                };
                 widgets::card(ui, pal, |ui| {
-                    widgets::row(ui, pal, "Font", Some("Icon Nerd luôn đúng một ô"), |ui| {
-                        *font_changed |= widgets::segmented(
-                            ui,
-                            pal,
-                            &mut self.settings.font,
-                            &[(FontChoice::JetBrains, "JetBrains Mono"), (FontChoice::SfMono, "SF Mono")],
-                        );
+                    widgets::row(ui, pal, "Font", Some("Font đơn cách đang cài trên máy này"), |ui| {
+                        if widgets::button(ui, pal, &format!("{current}  ▾"), true).clicked() {
+                            self.font_picker = !self.font_picker;
+                            if self.font_picker && self.font_db.is_none() {
+                                self.font_db = Some(fonts::load_database());
+                            }
+                        }
                     });
-                    if self.settings.font == FontChoice::SfMono && sf_mono_bytes().is_none() {
-                        ui.add_space(-6.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(RichText::new("SF Mono chưa có trên máy này, đang dùng JetBrains Mono.").size(11.0).color(pal.muted));
-                        });
-                    }
                     widgets::divider(ui, pal);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -991,6 +1004,24 @@ impl FlintApp {
                         }
                     });
                 });
+                if self.font_picker {
+                    let mut families = vec![fonts::BUNDLED.to_string()];
+                    if let Some(db) = &self.font_db {
+                        families.extend(fonts::monospace_families(db).into_iter().filter(|f| f != fonts::BUNDLED));
+                    }
+                    ui.add_space(8.0);
+                    widgets::card(ui, pal, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for name in &families {
+                                if widgets::nav_item(ui, pal, name, *name == current).clicked() {
+                                    self.settings.font_family = name.clone();
+                                    *font_changed = true;
+                                    *changed = true;
+                                }
+                            }
+                        });
+                    });
+                }
             }
             SettingsPage::Appearance => {
                 section_label(ui, pal, "GIAO DIỆN");
@@ -1319,35 +1350,28 @@ fn themed_visuals(dark: bool, pal: &Palette) -> egui::Visuals {
     v
 }
 
-/// The terminal font is the chosen family; the bundled JetBrains Mono Nerd Font follows it,
-/// so every Nerd icon still renders one cell wide. It is also the interface's fallback.
-fn install_fonts(ctx: &egui::Context, choice: FontChoice) {
-    let mut fonts = egui::FontDefinitions::default();
+/// The terminal font: the chosen family first (if one is picked and installed), then the bundled
+/// JetBrains Mono Nerd Font Mono, so every Nerd icon still renders one cell wide. The bundled font
+/// is also the interface's fallback.
+fn install_fonts(ctx: &egui::Context, family: &str, db: Option<&fontdb::Database>) {
+    let mut fonts_def = egui::FontDefinitions::default();
     let bundled = "jetbrains-nerd-mono";
-    fonts.font_data.insert(
+    fonts_def.font_data.insert(
         bundled.into(),
         std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"))),
     );
     let mut mono: Vec<String> = Vec::new();
-    if choice == FontChoice::SfMono {
-        if let Some(bytes) = sf_mono_bytes() {
-            fonts.font_data.insert("sf-mono".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            mono.push("sf-mono".into());
-        }
+    let chosen = (!family.is_empty() && family != fonts::BUNDLED)
+        .then(|| db.and_then(|db| fonts::family_bytes(db, family)))
+        .flatten();
+    if let Some(bytes) = chosen {
+        fonts_def.font_data.insert("user-font".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        mono.push("user-font".into());
     }
     mono.push(bundled.into());
-    fonts.families.entry(egui::FontFamily::Monospace).or_default().splice(0..0, mono);
-    fonts.families.entry(egui::FontFamily::Proportional).or_default().push(bundled.into());
-    ctx.set_fonts(fonts);
-}
-
-/// SF Mono from the system font folders, if installed. Missing means the bundled font is used.
-fn sf_mono_bytes() -> Option<Vec<u8>> {
-    let mut candidates = vec![PathBuf::from("/Library/Fonts/SF-Mono-Regular.otf")];
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Library/Fonts/SF-Mono-Regular.otf"));
-    }
-    candidates.iter().find_map(|p| std::fs::read(p).ok())
+    fonts_def.families.entry(egui::FontFamily::Monospace).or_default().splice(0..0, mono);
+    fonts_def.families.entry(egui::FontFamily::Proportional).or_default().push(bundled.into());
+    ctx.set_fonts(fonts_def);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

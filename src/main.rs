@@ -1,6 +1,7 @@
 //! Flint: a small, fast terminal with a vertical tab sidebar.
 
 mod app;
+mod fonts;
 mod keys;
 mod layout;
 mod pane;

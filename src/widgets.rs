@@ -27,10 +27,13 @@ pub fn divider(ui: &mut Ui, pal: &Palette) {
 pub fn row(ui: &mut Ui, pal: &Palette, label: &str, hint: Option<&str>, control: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), egui::Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(14.0);
+        // The text column stops short of the control, so long hints wrap instead of overlapping it.
+        let text_width = (ui.available_width() - 240.0).max(120.0);
         ui.vertical(|ui| {
+            ui.set_max_width(text_width);
             ui.label(RichText::new(label).size(13.0).color(pal.text));
             if let Some(hint) = hint {
-                ui.label(RichText::new(hint).size(11.0).color(pal.muted));
+                ui.label(RichText::new(hint).size(12.0).color(pal.muted));
             }
         });
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
