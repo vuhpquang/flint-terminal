@@ -47,11 +47,20 @@ scripts/bundle.sh 0.1.0   # dist/Flint.app
 
 ## Platforms
 
-macOS 13+ is the main platform. Linux x86_64 (Ubuntu 22.04 and later) builds in GitHub Actions
-(`.github/workflows/linux.yml`) as `flint-X.Y.Z-linux-x86_64.tar.gz`: unpack it and run `./flint`, or
-copy `flint.desktop` and `flint.png` into `~/.local/share` to get a launcher entry. On Linux, updates
-open the release page instead of installing in place. Windows comes later (no working-directory lookup
-or link opening there yet).
+macOS 13+ is the main platform. Linux (x86_64) is supported; Windows comes later.
+
+### Install on Linux
+
+```sh
+# Any distro: installs to ~/.local (no root)
+curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-linux.sh | sh
+
+# Ubuntu 22.04 and later: the .deb from the newest release
+curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/latest/download/flint_0.1.0_amd64.deb
+sudo apt install ./flint_0.1.0_amd64.deb
+```
+
+In the second command, replace 0.1.0 with the newest version on the release page. On Linux, Flint offers new versions and opens the release page; it does not install them in place.
 
 ## License
 

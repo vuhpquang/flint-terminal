@@ -2,7 +2,7 @@
 
 A minimal, fast terminal app for macOS (first), Linux (Ubuntu) and Windows. A vertical tab sidebar,
 split panes, and a red dot for tabs that need attention. Built for running Claude Code and simple
-shells. Repo `vuhpquang/flint-terminal` (private), branch `main` (= release branch). Bundle id
+shells. Repo `vuhpquang/flint-terminal` (public), branch `main` (= release branch). Bundle id
 `com.vuhpquang.flint`. The hub is `software-team`; this repo is a submodule of it.
 
 Decisions: `docs/` is not used yet. The UI was settled on a Claude artifact (hub rule `design.md`).
@@ -18,7 +18,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - `cargo test` — unit tests (layout, keys, time, git branch, bundle id).
 - `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, ad-hoc signed.
 - Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
-- Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office).
+- Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office),
+  then `scripts/release-linux.sh vX.Y.Z` (builds the Linux tar.gz and .deb in Actions, attaches them).
 
 ## Layout
 - `src/main.rs` — window setup.
@@ -45,8 +46,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - The release asset is `Flint-X.Y.Z.zip` holding `Flint.app`, on a `vX.Y.Z` tag marked Latest.
 
 ## Gotchas
-- The repo is private: the updater needs `FLINT_GITHUB_TOKEN` in the environment to reach
-  `releases/latest`. Without it, the check says GitHub could not be reached.
+- Linux users: `scripts/install-linux.sh` (curl) and the `.deb` (apt) take the public release assets.
+  Linux never installs in place: the update window opens the release page.
 - The app is ad-hoc signed (not notarized). The first launch from `/Applications` needs right-click → Open.
 - Shell working directories are read with `lsof` on macOS (`/proc/<pid>/cwd` on Linux) every 1.5 s.
   Fine for a few tabs; replace with libproc if it shows up in a profile.

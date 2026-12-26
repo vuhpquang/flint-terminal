@@ -109,3 +109,20 @@ jobs:
           command -v flint
           test -f /usr/share/applications/flint.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/flint.png
+
+  # The public installer, as a user runs it: the newest release, checksum, install, remove.
+  install-script:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install with scripts/install-linux.sh
+        run: |
+          set -eu
+          sh scripts/install-linux.sh
+          test -x "$HOME/.local/bin/flint"
+          grep -q "Exec=$HOME/.local/bin/flint" "$HOME/.local/share/applications/flint.desktop"
+          sh scripts/install-linux.sh --uninstall
+          test ! -e "$HOME/.local/bin/flint"
