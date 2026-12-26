@@ -136,8 +136,9 @@ pub struct FlintApp {
     bell_flash: HashMap<PaneId, Instant>,
     /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
     quit_key_taken: bool,
-    /// Tab being dragged to a new place in the sidebar.
-    drag_tab: Option<usize>,
+    /// A press on a tab row (row, where it started), and whether it has become a drag.
+    tab_press: Option<(usize, Pos2)>,
+    tab_dragging: bool,
     /// Last key press or typed text: the cursor stays solid for a moment after typing.
     last_input: Instant,
     /// Installed fonts, loaded when a non-bundled font is in use or the picker opens.
@@ -211,7 +212,8 @@ impl FlintApp {
             preedit: String::new(),
             bell_flash: HashMap::new(),
             quit_key_taken: false,
-            drag_tab: None,
+            tab_press: None,
+            tab_dragging: false,
             last_input: Instant::now(),
             font_db: None,
             font_picker: false,
@@ -881,10 +883,14 @@ impl FlintApp {
         ui.add_space(6.0);
         for i in 0..self.tabs.len() {
             let (title, sub) = self.tab_label(i);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click_and_drag());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click());
             row_rects.push(rect);
-            if resp.drag_started() {
-                self.drag_tab = Some(i);
+            // A press on this row starts a possible drag; the pointer is tracked below.
+            if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                    self.tab_press = Some((i, p));
+                    self.tab_dragging = false;
+                }
             }
             let hovered = resp.hovered();
             let active = i == self.active;
@@ -947,7 +953,7 @@ impl FlintApp {
             }
 
             // Clicks: the mark closes, the rest of the row selects. Middle click closes.
-            if resp.clicked() {
+            if resp.clicked() && !self.tab_dragging {
                 let on_mark = hovered && resp.interact_pointer_pos().is_some_and(|p| x_rect.contains(p));
                 if on_mark {
                     close = Some(i);
@@ -967,16 +973,34 @@ impl FlintApp {
                 }
             }
         }
-        // Dropping a dragged tab on another row moves it there.
-        if let Some(from) = self.drag_tab {
-            if !ui.input(|i| i.pointer.primary_down()) {
-                self.drag_tab = None;
-                let drop_y = ui.input(|i| i.pointer.interact_pos()).map(|p| p.y);
-                if let Some(to) = drop_y.and_then(|y| row_rects.iter().position(|r| y >= r.top() && y < r.bottom())) {
-                    if to != from {
-                        self.move_tab(from, to);
+        // Dragging a tab: once the pointer has moved a few points from the press, it follows the
+        // pointer, and a line shows where it will land. Releasing moves the tab there.
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let down = ui.input(|i| i.pointer.primary_down());
+        if let Some((from, start)) = self.tab_press {
+            if down {
+                if pointer.is_some_and(|p| (p.y - start.y).abs() > 6.0) {
+                    self.tab_dragging = true;
+                }
+                if self.tab_dragging {
+                    if let Some(to) = pointer.and_then(|p| row_rects.iter().position(|r| p.y >= r.top() && p.y < r.bottom())) {
+                        let r = row_rects[to];
+                        let y = if to < from || (to == from) { r.top() } else { r.bottom() };
+                        ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y - 1.0), Vec2::new(r.width() - 16.0, 2.0)), 1.0, pal.accent);
+                    }
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                if self.tab_dragging {
+                    if let Some(to) = pointer.and_then(|p| row_rects.iter().position(|r| p.y >= r.top() && p.y < r.bottom())) {
+                        if to != from {
+                            self.move_tab(from, to);
+                        }
                     }
                 }
+                self.tab_press = None;
+                // The release that ends a drag must not also select a tab (see the click above).
+                self.tab_dragging = false;
             }
         }
         if let Some(i) = select {
