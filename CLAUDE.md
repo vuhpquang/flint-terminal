@@ -16,7 +16,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 ## Commands
 - `cargo run` — run the debug build.
 - `cargo test` — unit tests (layout, keys, time, git branch, bundle id).
-- `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, ad-hoc signed.
+- `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, signed with the stable
+  `Flint Self-Signed` identity (create it once: `~/.config/flint-signing/`, see Gotchas).
 - Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
 - Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office),
   then `scripts/release-linux.sh vX.Y.Z` (builds the Linux tar.gz and .deb in Actions, attaches them).
@@ -52,7 +53,11 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
   Ctrl+C / Ctrl+X / Ctrl+V are Copy / Cut / Paste events (no key event), handled in the event loop.
 - Linux users: `scripts/install-linux.sh` (curl) and the `.deb` (apt) take the public release assets.
   Linux never installs in place: the update window opens the release page.
-- The app is ad-hoc signed (not notarized). The first launch from `/Applications` needs right-click → Open.
+- The app is signed with the self-signed `Flint Self-Signed` identity (not notarized). Updates install only
+  over a copy with the same identity; an ad-hoc build can never update an installed copy. Create the identity
+  once: `openssl req -x509` with `extendedKeyUsage=codeSigning` (see `~/.config/flint-signing/cert.cnf`), export
+  a `.p12` with `-legacy` (macOS `security` rejects OpenSSL 3's default), `security import … -A -T /usr/bin/codesign`.
+  The first launch of a new identity from `/Applications` needs right-click → Open.
 - Shell working directories are read with `lsof` on macOS (`/proc/<pid>/cwd` on Linux) every 1.5 s.
   Fine for a few tabs; replace with libproc if it shows up in a profile.
 - `Pane::drop` sends `Msg::Shutdown`, which closes the PTY and sends SIGHUP to the shell.

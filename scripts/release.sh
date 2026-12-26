@@ -22,6 +22,9 @@ OLD_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 cargo test --quiet
 scripts/bundle.sh "$VERSION"
+# Installed copies accept an update only when it is signed by the same identity as they are.
+codesign -dvv dist/Flint.app 2>&1 | grep -q "Authority=Flint Self-Signed" \
+  || { echo "dist/Flint.app is not signed by 'Flint Self-Signed': installed copies would refuse it"; exit 1; }
 ZIP="dist/Flint-$VERSION.zip"
 rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent dist/Flint.app "$ZIP"
