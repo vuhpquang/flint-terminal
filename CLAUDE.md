@@ -1,6 +1,6 @@
 # Flint Terminal — notes for Claude
 
-A minimal, fast terminal app for macOS (first), Linux (Ubuntu) and Windows. A vertical tab sidebar,
+A minimal, fast terminal app for macOS (first), Linux (Ubuntu) and Windows (x86_64 both). A vertical tab sidebar,
 split panes, and a red dot for tabs that need attention. Built for running Claude Code and simple
 shells. Repo `vuhpquang/flint-terminal` (public), branch `main` (= release branch). Bundle id
 `com.vuhpquang.flint`. The hub is `software-team`; this repo is a submodule of it.
@@ -20,6 +20,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
 - Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office),
   then `scripts/release-linux.sh vX.Y.Z` (builds the Linux tar.gz and .deb in Actions, attaches them).
+- Windows: `.github/workflows/windows.yml` builds `flint-X.Y.Z-windows-x86_64.zip` in Actions (run by hand on
+  a tag); `scripts/install-windows.ps1` is the user installer. Windows keys: Ctrl+Shift where the Mac says ⌘.
 
 ## Layout
 - `src/main.rs` — window setup.
@@ -46,6 +48,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - The release asset is `Flint-X.Y.Z.zip` holding `Flint.app`, on a `vX.Y.Z` tag marked Latest.
 
 ## Gotchas
+- On Linux and Windows, Command is Ctrl in egui: `keys.rs` and `handle_shortcuts` must not treat it as ⌘ there.
+  Ctrl+C / Ctrl+X / Ctrl+V are Copy / Cut / Paste events (no key event), handled in the event loop.
 - Linux users: `scripts/install-linux.sh` (curl) and the `.deb` (apt) take the public release assets.
   Linux never installs in place: the update window opens the release page.
 - The app is ad-hoc signed (not notarized). The first launch from `/Applications` needs right-click → Open.
