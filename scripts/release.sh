@@ -18,6 +18,7 @@ if [ "$DRY_RUN" != 1 ] && [ -n "$(git status --porcelain)" ]; then
   echo "working tree is not clean; commit or stash first"; exit 1
 fi
 
+OLD_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 cargo test --quiet
 scripts/bundle.sh "$VERSION"
@@ -32,7 +33,8 @@ if [ "$INSTALL" = 1 ]; then
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
-  git checkout -- Cargo.toml
+  # Put back only the version line: other uncommitted edits in Cargo.toml stay.
+  sed -i '' "s/^version = \".*\"/version = \"$OLD_VERSION\"/" Cargo.toml
   echo "dry run: $ZIP built, version bump reverted"
   exit 0
 fi

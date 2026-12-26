@@ -86,6 +86,22 @@ func writePNG(_ image: CGImage, to path: String) {
     CGImageDestinationFinalize(dest)
 }
 
+/// Straight-alpha RGBA bytes, row by row, top to bottom: the layout egui's IconData expects.
+func writeRGBA(_ image: CGImage, to path: String) {
+    let w = image.width, h = image.height
+    var bytes = [UInt8](repeating: 0, count: w * h * 4)
+    let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    for i in stride(from: 0, to: bytes.count, by: 4) {
+        let a = bytes[i + 3]
+        if a > 0 && a < 255 {
+            for c in 0..<3 { bytes[i + c] = UInt8(min(255, Int(bytes[i + c]) * 255 / Int(a))) }
+        }
+    }
+    FileManager.default.createFile(atPath: path, contents: Data(bytes))
+}
+
 let iconset = "\(outDir)/AppIcon.iconset"
 try? FileManager.default.removeItem(atPath: iconset)
 try! FileManager.default.createDirectory(atPath: iconset, withIntermediateDirectories: true)
@@ -99,4 +115,6 @@ for (name, px) in entries {
     writePNG(render(pixels: px), to: "\(iconset)/\(name)")
 }
 writePNG(render(pixels: 1024), to: "\(outDir)/AppIcon-1024.png")
+// Raw RGBA (straight alpha, 256x256) for the window and Dock icon at runtime.
+writeRGBA(render(pixels: 256), to: "\(outDir)/app-icon-256.rgba")
 print("wrote \(iconset)")

@@ -17,6 +17,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Flint")
+            // Our icon, not eframe's default: that default is what showed up in the Dock.
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon/app-icon-256.rgba").to_vec(),
+                width: 256,
+                height: 256,
+            })
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([480.0, 300.0]),
         ..Default::default()
