@@ -13,6 +13,13 @@ use serde::Deserialize;
 pub const REPO: &str = "vuhpquang/flint-terminal";
 pub const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 pub const BUNDLE_ID: &str = "com.vuhpquang.flint";
+/// Only the Mac app swaps itself in place. Linux and Windows open the release page instead.
+pub const CAN_INSTALL: bool = cfg!(target_os = "macos");
+
+/// The GitHub release page of a version, for the platforms that install by hand.
+pub fn release_page(version: &str) -> String {
+    format!("https://github.com/{REPO}/releases/tag/v{version}")
+}
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -89,6 +96,9 @@ fn fail(code: &'static str, message: impl Into<String>) -> InstallError {
 /// The new bundle must satisfy the designated requirement of the running copy (the same
 /// signing identity). GitHub alone is not trusted: a release by anyone else is refused.
 pub fn install(release: &Release) -> Result<(), InstallError> {
+    if !CAN_INSTALL {
+        return Err(fail("unsupported", "Automatic install is only for the Mac app. Download the new version from the release page."));
+    }
     let current = current_app_bundle().ok_or_else(|| fail("not_bundled", "Flint is not running from an .app bundle"))?;
     let requirement = pinned_requirement(&current)?;
 

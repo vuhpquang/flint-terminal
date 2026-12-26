@@ -37,6 +37,21 @@ pub fn iso_now() -> String {
     )
 }
 
+/// Open a web link in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    };
+    let _ = cmd.arg(url).spawn();
+}
+
 /// Working directory of a process.
 pub fn cwd_of(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]

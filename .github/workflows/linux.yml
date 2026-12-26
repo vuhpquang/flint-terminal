@@ -1,0 +1,62 @@
+name: Linux build
+
+# Builds Flint for Linux (x86_64) and packs flint-<version>-linux-x86_64.tar.gz.
+# Started by hand on a tag: gh workflow run linux.yml -f tag=vX.Y.Z
+# The release script attaches the artifact to the GitHub release after the Mac release exists.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # 22.04 keeps the glibc requirement at the oldest Ubuntu LTS we support.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install system libraries for eframe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
+            libfontconfig1-dev libx11-dev libxi-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked --quiet
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Pack
+        run: |
+          set -eu
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          NAME="flint-${VERSION}-linux-x86_64"
+          mkdir -p "dist/$NAME"
+          cp target/release/flint "dist/$NAME/flint"
+          cp assets/icon/flint-256.png "dist/$NAME/flint.png"
+          cp scripts/flint.desktop "dist/$NAME/flint.desktop"
+          tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            dist/${{ env.NAME }}.tar.gz
+            dist/${{ env.NAME }}.tar.gz.sha256
+          if-no-files-found: error

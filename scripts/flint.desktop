@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flint
+Comment=A minimal, fast terminal with vertical tabs and split panes
+Exec=flint
+Icon=flint
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=flint

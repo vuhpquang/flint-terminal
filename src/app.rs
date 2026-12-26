@@ -1264,7 +1264,7 @@ impl FlintApp {
                     let offset = pane.term.lock().grid().display_offset();
                     let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
                     if let Some(url) = url_at(&pane.term.lock(), point) {
-                        let _ = std::process::Command::new("open").arg(url).spawn();
+                        crate::util::open_url(&url);
                     }
                 }
             }
@@ -1938,7 +1938,11 @@ impl FlintApp {
                 ui.add_space(8.0);
                 ui.add_enabled_ui(!self.installing, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(egui::Button::new(if self.installing { "Installing…" } else { "Install Update" })).clicked() {
+                        if !updater::CAN_INSTALL {
+                            if ui.add(egui::Button::new("Open Release Page")).clicked() {
+                                crate::util::open_url(&updater::release_page(&rel.version));
+                            }
+                        } else if ui.add(egui::Button::new(if self.installing { "Installing…" } else { "Install Update" })).clicked() {
                             action = Some("install");
                         }
                         if ui.button("Remind Me Tomorrow").clicked() {
