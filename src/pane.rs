@@ -139,7 +139,10 @@ impl Pane {
             ..Default::default()
         };
         let pty = tty::new(&options, window_size, id)?;
+        #[cfg(unix)]
         let pid = pty.child().id();
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, |p| p.get());
         #[cfg(unix)]
         let master_fd = std::os::fd::AsRawFd::as_raw_fd(pty.file());
         #[cfg(not(unix))]

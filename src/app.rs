@@ -1631,7 +1631,7 @@ impl FlintApp {
     fn dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<PathBuf>>())
             .into_iter()
-            .map(|p| shell_quote(&p.to_string_lossy()))
+            .filter_map(|p| shell_quote(&p.to_string_lossy()))
             .collect();
         if paths.is_empty() {
             return;
@@ -2228,12 +2228,28 @@ fn url_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) 
     (word.starts_with("https://") || word.starts_with("http://")).then(|| word.to_string())
 }
 
-/// A path as one shell word: plain, or in single quotes.
-fn shell_quote(path: &str) -> String {
+/// A path as one shell word: plain, or in single quotes. `None` when the path cannot be quoted safely.
+#[cfg(unix)]
+fn shell_quote(path: &str) -> Option<String> {
     if path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c)) {
-        path.to_string()
+        Some(path.to_string())
     } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
+        Some(format!("'{}'", path.replace('\'', "'\\''")))
+    }
+}
+
+/// On Windows the shell is PowerShell by default. It reads several Unicode quote marks as single
+/// quotes and expands `$` and backticks in double quotes, so a path with any of those is not typed
+/// at all rather than escaped.
+#[cfg(windows)]
+fn shell_quote(path: &str) -> Option<String> {
+    if path.chars().any(|c| "'\"`$\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) {
+        return None;
+    }
+    if path.chars().all(|c| c.is_ascii_alphanumeric() || "\\/._-+:@%".contains(c)) {
+        Some(path.to_string())
+    } else {
+        Some(format!("'{path}'"))
     }
 }
 

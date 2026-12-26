@@ -88,11 +88,12 @@ mod tests {
         if cfg!(target_os = "macos") {
             return;
         }
-        // Command is Ctrl here: these must still go to the shell as control bytes.
-        assert_eq!(key_bytes(Key::D, Modifiers::COMMAND, false).unwrap(), vec![4]);
-        assert_eq!(key_bytes(Key::R, Modifiers::COMMAND, false).unwrap(), vec![18]);
+        // egui sets both flags for Ctrl on these platforms: these must still go to the shell as control bytes.
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        assert_eq!(key_bytes(Key::D, ctrl, false).unwrap(), vec![4]);
+        assert_eq!(key_bytes(Key::R, ctrl, false).unwrap(), vec![18]);
         // Ctrl+V is paste (Event::Paste), not a byte.
-        assert!(key_bytes(Key::V, Modifiers::COMMAND, false).is_none());
+        assert!(key_bytes(Key::V, ctrl, false).is_none());
     }
 
     #[test]
