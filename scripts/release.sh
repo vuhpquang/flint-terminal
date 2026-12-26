@@ -40,7 +40,12 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 git add Cargo.toml Cargo.lock
-git commit -m "release: v$VERSION"
+# The first release may already carry this version (Cargo.toml set by hand): then there is no bump to commit.
+if git diff --cached --quiet; then
+  git commit --allow-empty -m "release: v$VERSION"
+else
+  git commit -m "release: v$VERSION"
+fi
 git tag "v$VERSION"
 if [ "$PUBLISH" = 1 ]; then
   git push origin main "v$VERSION"
