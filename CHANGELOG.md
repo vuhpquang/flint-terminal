@@ -1,6 +1,15 @@
 # Changelog
 
-## 0.1.0 - unreleased
+## 0.2.0
+
+- Windows (x86_64): a zip and a one-line PowerShell installer.
+- Linux and Windows: Ctrl keys reach the shell again (Ctrl+C, Ctrl+D, Ctrl+R…). Ctrl+C interrupts, Ctrl+Shift+C copies, Ctrl+V pastes, and the other Ctrl keys (Ctrl+X included) go to the shell. App shortcuts use Ctrl+Shift there.
+- Linux (x86_64): a .deb and a curl installer.
+- Updates on Linux and Windows open the release page.
+
+## 0.1.0
+
+- First version (macOS).
 
 - First version: vertical tab sidebar, split panes (right and down), red dot for tabs that need attention.
 - Light and dark themes, or follow the system.

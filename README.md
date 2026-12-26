@@ -2,7 +2,7 @@
 
 A minimal, fast terminal. Vertical tabs, split panes, and a red dot when a tab needs you.
 
-## Features (v0.1.0)
+## Features (v0.2.0)
 
 - **Vertical tab sidebar.** Each tab shows its folder and git branch. Toggle it with ⌘E.
 - **Split panes.** ⌘D splits right, ⌘⇧D splits down, ⌘⌥← ↑ ↓ → moves focus, ⌘W closes the pane.
@@ -46,7 +46,7 @@ Requires Rust (stable).
 ```sh
 cargo run              # debug build
 cargo test             # unit tests
-scripts/bundle.sh 0.1.0   # dist/Flint.app
+scripts/bundle.sh 0.2.0   # dist/Flint.app
 ```
 
 ## Platforms
@@ -60,11 +60,11 @@ macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported.
 curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-linux.sh | sh
 
 # Ubuntu 22.04 and later: the .deb from the newest release
-curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/latest/download/flint_0.1.0_amd64.deb
-sudo apt install ./flint_0.1.0_amd64.deb
+curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/latest/download/flint_0.2.0_amd64.deb
+sudo apt install ./flint_0.2.0_amd64.deb
 ```
 
-In the second command, replace 0.1.0 with the newest version on the release page. On Linux, Flint offers new versions and opens the release page; it does not install them in place.
+In the second command, replace 0.2.0 with the newest version on the release page. On Linux, Flint offers new versions and opens the release page; it does not install them in place.
 
 Run `flint` from a terminal, or find Flint in the application menu.
 
