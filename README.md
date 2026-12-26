@@ -23,6 +23,10 @@ A minimal, fast terminal. Vertical tabs, split panes, and a red dot when a tab n
 | ⌘E | Show / hide the sidebar |
 | ⌘, | Settings |
 
+On Linux and Windows, use **Ctrl+Shift** where the table says ⌘ (for example Ctrl+Shift+T for a new tab).
+Ctrl+C sends the interrupt to the shell, Ctrl+Shift+C copies a selection, Ctrl+V pastes, and the other
+Ctrl keys go to the shell as usual.
+
 ## Updates
 
 Flint checks GitHub Releases for a newer version, 10 seconds after launch and then every 6 hours.
@@ -47,7 +51,7 @@ scripts/bundle.sh 0.1.0   # dist/Flint.app
 
 ## Platforms
 
-macOS 13+ is the main platform. Linux (x86_64) is supported; Windows comes later.
+macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported.
 
 ### Install on Linux
 
@@ -73,6 +77,18 @@ curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scrip
 # installed with the .deb
 sudo apt remove flint
 ```
+
+### Install on Windows
+
+Windows 10 (version 1809) or later. In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-windows.ps1 | iex
+```
+
+It installs to `%LOCALAPPDATA%\Programs\Flint` for your user only (no administrator rights) and adds
+a Start menu entry. To remove it, run the same command with `$env:FLINT_UNINSTALL = '1'` first.
+Windows shows an "unknown publisher" warning the first time: the build is not code-signed yet.
 
 ## License
 
