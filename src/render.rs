@@ -50,6 +50,32 @@ struct RowPaint {
     bgs: Vec<(Rect, Color32)>,
     /// Text runs, relative to the pane's text origin.
     texts: Vec<(Pos2, Arc<Galley>)>,
+    /// Powerline shapes drawn as geometry, so they fill their cell exactly.
+    shapes: Vec<(Vec<Pos2>, Color32)>,
+}
+
+/// Powerline separators (U+E0B0…E0B7) drawn as shapes, filling the cell edge to edge.
+/// Returns the outline, relative to the cell's top-left, in cell units (width `w`, height `h`).
+fn powerline_shape(c: char, w: f32, h: f32) -> Option<Vec<Pos2>> {
+    let semicircle = |flat_on_left: bool| -> Vec<Pos2> {
+        // Half ellipse, flat side on the cell's left (or right), bulging the other way.
+        let (cx, rx) = if flat_on_left { (0.0, w) } else { (w, w) };
+        let steps = 24;
+        let mut pts = Vec::with_capacity(steps + 2);
+        for k in 0..=steps {
+            let t = std::f32::consts::PI * (k as f32 / steps as f32 - 0.5);
+            let x = cx + if flat_on_left { rx * t.cos() } else { -rx * t.cos() };
+            pts.push(Pos2::new(x, h / 2.0 + (h / 2.0) * t.sin()));
+        }
+        pts
+    };
+    Some(match c {
+        '\u{e0b0}' => vec![Pos2::new(0.0, 0.0), Pos2::new(w, h / 2.0), Pos2::new(0.0, h)],
+        '\u{e0b2}' => vec![Pos2::new(w, 0.0), Pos2::new(0.0, h / 2.0), Pos2::new(w, h)],
+        '\u{e0b4}' => semicircle(true),
+        '\u{e0b6}' => semicircle(false),
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -111,6 +137,9 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
         }
         for (pos, galley) in &row.texts {
             painter.galley(origin + pos.to_vec2(), galley.clone(), pal.text);
+        }
+        for (pts, color) in &row.shapes {
+            painter.add(egui::Shape::convex_polygon(pts.iter().map(|p| *p + origin.to_vec2()).collect(), *color, Stroke::NONE));
         }
     }
 
@@ -196,6 +225,13 @@ fn build_row(
             out.bgs.push((cell_rect(Pos2::ZERO, row, col, width, cell), bg));
         }
 
+        if let Some(outline) = powerline_shape(c.c, cell.x * width as f32, cell.y) {
+            flush(&mut run, &mut out);
+            let origin = top_left(col);
+            let pts = outline.into_iter().map(|p| origin + p.to_vec2()).collect();
+            out.shapes.push((pts, fg));
+            continue;
+        }
         if c.c == ' ' || c.c == '\0' {
             flush(&mut run, &mut out);
             continue;

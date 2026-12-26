@@ -1,0 +1,151 @@
+//! Flint's own controls, painted from the palette. egui's defaults are not used for Settings or menus.
+
+use egui::{Align, Color32, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
+
+use crate::theme::Palette;
+
+/// A rounded group of rows, like a settings card.
+pub fn card(ui: &mut Ui, pal: &Palette, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(pal.card)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::symmetric(0, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// A thin divider inside a card.
+pub fn divider(ui: &mut Ui, pal: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top()), Vec2::new(rect.width() - 14.0, 1.0)), 0.0, pal.border);
+}
+
+/// One row: the label (and a hint) on the left, the control on the right.
+pub fn row(ui: &mut Ui, pal: &Palette, label: &str, hint: Option<&str>, control: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(13.0).color(pal.text));
+            if let Some(hint) = hint {
+                ui.label(RichText::new(hint).size(11.0).color(pal.muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(14.0);
+            control(ui);
+        });
+    });
+}
+
+/// A switch: a pill with a knob. Returns the response; `changed()` is true after a click.
+pub fn toggle(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let track = if *on { pal.accent } else { pal.track };
+    ui.painter().rect_filled(rect, 10.0, track);
+    let knob_x = if *on { rect.right() - 10.0 } else { rect.left() + 10.0 };
+    ui.painter().circle_filled(Pos2::new(knob_x, rect.center().y), 8.0, Color32::WHITE);
+    resp
+}
+
+/// A row of choices in a track, the chosen one raised. Returns true when the choice changed.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, pal: &Palette, value: &mut T, options: &[(T, &str)]) -> bool {
+    let font = FontId::proportional(12.0);
+    let pad = 12.0;
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.text).size().x + pad * 2.0)
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total, 28.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, pal.track);
+    let mut changed = false;
+    let mut x = rect.left() + 2.0;
+    for (i, (v, label)) in options.iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(x, rect.top() + 2.0), Vec2::new(widths[i], 24.0));
+        let resp = ui.interact(r, ui.id().with(("segment", i)), Sense::click());
+        let selected = *value == *v;
+        if selected {
+            ui.painter().rect_filled(r, 6.0, pal.card);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 6.0, pal.hover);
+        }
+        ui.painter().text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            font.clone(),
+            if selected { pal.text } else { pal.muted },
+        );
+        if resp.clicked() && !selected {
+            *value = *v;
+            changed = true;
+        }
+        x += widths[i];
+    }
+    changed
+}
+
+/// A left navigation item: a full-width pill, raised when selected.
+pub fn nav_item(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, 8.0, pal.selected);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, pal.hover);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if selected { pal.text } else { pal.muted },
+    );
+    resp
+}
+
+/// A small pill button for an action inside a row.
+pub fn button(ui: &mut Ui, pal: &Palette, label: &str, enabled: bool) -> Response {
+    let font = FontId::proportional(12.5);
+    let width = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.text).size().x + 28.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), sense);
+    let fill = if !enabled {
+        pal.track
+    } else if resp.hovered() {
+        pal.selected
+    } else {
+        pal.track
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        if enabled { pal.text } else { pal.muted },
+    );
+    resp
+}
+
+/// One item of a menu: a full-width row, highlighted on hover.
+pub fn menu_item(ui: &mut Ui, pal: &Palette, label: &str, danger: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.shrink(4.0), 6.0, pal.selected);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if danger { pal.attention } else { pal.text },
+    );
+    resp
+}

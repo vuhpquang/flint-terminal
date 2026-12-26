@@ -31,6 +31,9 @@ pub struct Palette {
     /// The focused pane's background, and the inactive panes' (the window colour).
     pub pane_active: Color32,
     pub pane_inactive: Color32,
+    /// Cards and popups; a control track (segments, buttons).
+    pub card: Color32,
+    pub track: Color32,
     /// Sidebar background (a half step off `bg`).
     pub sidebar: Color32,
     pub text: Color32,
@@ -54,6 +57,8 @@ impl Palette {
                 bg: rgb(0x0C0C0E),
                 pane_active: rgb(0x16161A),
                 pane_inactive: rgb(0x0C0C0E),
+                card: rgb(0x1C1C21),
+                track: rgb(0x26262C),
                 sidebar: rgb(0x18181B),
                 text: rgb(0xE8E8EA),
                 muted: rgb(0x8E8E96),
@@ -76,6 +81,8 @@ impl Palette {
                 bg: rgb(0xF2F2F4),
                 pane_active: rgb(0xFFFFFF),
                 pane_inactive: rgb(0xF2F2F4),
+                card: rgb(0xFFFFFF),
+                track: rgb(0xE6E6EB),
                 sidebar: rgb(0xF6F6F7),
                 text: rgb(0x1D1D1F),
                 muted: rgb(0x6E6E76),

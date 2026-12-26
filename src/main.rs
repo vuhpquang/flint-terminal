@@ -11,6 +11,7 @@ mod telemetry;
 mod theme;
 mod updater;
 mod util;
+mod widgets;
 
 fn main() -> eframe::Result {
     let process_start = std::time::Instant::now();
