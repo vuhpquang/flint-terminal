@@ -46,6 +46,7 @@ const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 #[derive(Clone, Copy)]
 enum PaneAction {
     Copy,
+    Zoom,
     Paste,
     SplitRight,
     SplitDown,
@@ -71,6 +72,8 @@ pub struct Tab {
     pub attention: bool,
     /// Typing goes to every pane of the tab (⌘⇧I).
     pub broadcast: bool,
+    /// Only the focused pane is shown, full size (⌘⇧↵). The other panes keep running.
+    pub zoomed: bool,
 }
 
 /// Per-pane facts read off the UI thread: working directory and git branch.
@@ -89,6 +92,8 @@ enum UpdateMsg {
 /// The title a shell's prompt hook sets before each prompt (see the Settings → Terminal snippet).
 /// Flint reads it as "a prompt starts here" and keeps it out of the tab title.
 const PROMPT_MARK: &str = "flint:prompt";
+/// A command that ran at least this long, when its tab is not in view, sends a notification.
+const LONG_COMMAND: std::time::Duration = std::time::Duration::from_secs(10);
 /// Prompts remembered per pane for ⌘↑ / ⌘↓.
 const MAX_PROMPTS: usize = 1000;
 
@@ -97,6 +102,13 @@ const PROMPT_SNIPPET: &str = "# zsh (~/.zshrc)\nflint_prompt() { printf '\\033]2
 
 /// How many closed tabs ⌘⇧T can bring back in one session.
 const CLOSED_TABS_KEPT: usize = 10;
+
+/// A close the user has to confirm, because a program is running in it.
+#[derive(Clone, Copy)]
+enum CloseRequest {
+    Pane(PaneId),
+    Tab(usize),
+}
 
 pub struct FlintApp {
     settings: Settings,
@@ -159,6 +171,8 @@ pub struct FlintApp {
     closed_cwds: Vec<PathBuf>,
     /// When the bell last made a sound (at most one a second).
     last_bell: Option<Instant>,
+    /// A close waiting for confirmation, and the programs that would stop.
+    close_confirm: Option<(CloseRequest, String)>,
     /// A window opened with ⌘N: it starts with one tab and does not write the session file,
     /// so it never overwrites the tabs of the window that saved it.
     ephemeral: bool,
@@ -251,6 +265,7 @@ impl FlintApp {
             bell_flash: HashMap::new(),
             closed_cwds: Vec::new(),
             last_bell: None,
+            close_confirm: None,
             ephemeral: std::env::args().any(|a| a == "--new-window"),
             quit_key_taken: false,
             tab_press: None,
@@ -394,7 +409,7 @@ impl FlintApp {
             let mut leaves = Vec::new();
             let layout = self.declare_layout(&tab.layout, &mut leaves);
             let Some(focused) = leaves.get(tab.focused).or(leaves.first()).copied() else { continue };
-            self.tabs.push(Tab { custom_title: tab.title, layout, focused, attention: false, broadcast: false });
+            self.tabs.push(Tab { custom_title: tab.title, layout, focused, attention: false, broadcast: false, zoomed: false });
         }
         if self.tabs.is_empty() {
             self.new_tab_in(ctx, None);
@@ -534,6 +549,7 @@ impl FlintApp {
                 focused: id,
                 attention: false,
                 broadcast: false,
+                zoomed: false,
             });
             self.active = self.tabs.len() - 1;
         }
@@ -580,6 +596,9 @@ impl FlintApp {
     }
 
     fn split(&mut self, ctx: &egui::Context, vertical: bool) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.zoomed = false;
+        }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let target = tab.focused;
         let cwd = self.panes.get(&target).and_then(|p| p.cwd.clone());
@@ -595,6 +614,107 @@ impl FlintApp {
     }
 
     /// Close the focused pane; closes the tab when it was the last pane.
+    /// ⌘⇧↵: show the focused pane alone, or go back to the split. Needs at least two panes.
+    fn toggle_zoom(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let mut ids = Vec::new();
+        tab.layout.panes(&mut ids);
+        if ids.len() > 1 {
+            tab.zoomed = !tab.zoomed;
+        }
+    }
+
+    /// ⌘W, the pane's ×, the pane menu: ask first when a program is running in the pane.
+    fn ask_close_pane(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let target = tab.focused;
+        match self.panes.get(&target).and_then(|p| p.program.clone()) {
+            Some(program) => self.close_confirm = Some((CloseRequest::Pane(target), program)),
+            None => self.close_pane(ctx),
+        }
+    }
+
+    /// Closing a tab: ask first when a program is running in one of its panes.
+    fn ask_close_tab(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(index) else { return };
+        let mut ids = Vec::new();
+        tab.layout.panes(&mut ids);
+        let programs: Vec<String> = ids.iter().filter_map(|id| self.panes.get(id)?.program.clone()).collect();
+        if programs.is_empty() {
+            self.close_tab(index, ctx);
+        } else {
+            self.close_confirm = Some((CloseRequest::Tab(index), programs.join(", ")));
+        }
+    }
+
+    /// The confirmation for a close with a running program: Esc or Hủy keeps everything running.
+    fn close_confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some((request, programs)) = self.close_confirm.clone() else { return };
+        let pal = self.pal;
+        let (title, what) = match request {
+            CloseRequest::Pane(_) => ("Đóng pane này?", "pane"),
+            CloseRequest::Tab(_) => ("Đóng tab này?", "tab"),
+        };
+        let mut confirm = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Area::new(Id::new("close-backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+                if resp.clicked() {
+                    cancel = true;
+                }
+            });
+        egui::Area::new(Id::new("close-dialog"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(RichText::new(title).size(17.0).color(pal.text).strong());
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("Đang chạy {programs}. Đóng {what} sẽ dừng chương trình này.")).size(12.5).color(pal.muted));
+                        ui.add_space(16.0);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, &pal, "Đóng", true).clicked() {
+                                confirm = true;
+                            }
+                            ui.add_space(8.0);
+                            if widgets::button(ui, &pal, "Hủy", true).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+        if confirm {
+            self.close_confirm = None;
+            match request {
+                CloseRequest::Pane(id) => {
+                    let found = self.tabs.iter().position(|t| {
+                        let mut ids = Vec::new();
+                        t.layout.panes(&mut ids);
+                        ids.contains(&id)
+                    });
+                    if let Some(i) = found {
+                        self.active = i;
+                        self.tabs[i].focused = id;
+                        self.close_pane(ctx);
+                    }
+                }
+                CloseRequest::Tab(i) => self.close_tab(i, ctx),
+            }
+        } else if cancel {
+            self.close_confirm = None;
+        }
+    }
+
     fn close_pane(&mut self, ctx: &egui::Context) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let target = tab.focused;
@@ -661,6 +781,7 @@ impl FlintApp {
             match event {
                 // The shell's prompt hook sets this title before each prompt: remember the line, keep the title.
                 TermEvent::Title(t) if t == PROMPT_MARK => {
+                    let mut done_visible: Option<bool> = None;
                     if let Some(p) = self.panes.get_mut(&id) {
                         let at = {
                             let term = p.term.lock();
@@ -672,6 +793,19 @@ impl FlintApp {
                             if p.prompts.len() > MAX_PROMPTS {
                                 p.prompts.remove(0);
                             }
+                        }
+                        // A command that ran a while, in a pane the user is not looking at: say it is done.
+                        if let Some(started) = p.last_enter.take() {
+                            if started.elapsed() >= LONG_COMMAND {
+                                done_visible = Some(p.visible.load(std::sync::atomic::Ordering::Relaxed));
+                            }
+                        }
+                    }
+                    if let Some(visible) = done_visible {
+                        let looking = visible && ctx.input(|i| i.viewport().focused).unwrap_or(false);
+                        if self.settings.notify_done && !looking {
+                            let name = tab_index.map(|i| self.tab_label(i).0).unwrap_or_else(|| "Flint".to_string());
+                            crate::util::notify("Lệnh đã chạy xong", &name);
                         }
                     }
                 }
@@ -910,7 +1044,7 @@ impl FlintApp {
             self.new_tab(ctx);
         }
         if consume(ctx, sc(cmd, Key::W)) {
-            self.close_pane(ctx);
+            self.ask_close_pane(ctx);
         }
         if consume(ctx, sc(cmd, Key::N)) {
             self.new_window();
@@ -926,6 +1060,9 @@ impl FlintApp {
                 tab.broadcast = !tab.broadcast;
             }
             self.feature("broadcast");
+        }
+        if consume(ctx, sc(cmd_shift, Key::Enter)) {
+            self.toggle_zoom();
         }
         if consume(ctx, sc(cmd_shift, Key::S)) {
             self.export_scrollback();
@@ -1064,6 +1201,9 @@ impl FlintApp {
     fn move_focus(&mut self, dx: f32, dy: f32) {
         // Layout rects are recomputed while painting; reuse the last frame's answer.
         let Some(tab) = self.tabs.get(self.active) else { return };
+        if tab.zoomed {
+            return; // only one pane is on screen
+        }
         let rects = self.last_rects.get(&self.active).cloned().unwrap_or_default();
         if let Some(next) = neighbour(&rects, tab.focused, dx, dy) {
             self.tabs[self.active].focused = next;
@@ -1104,6 +1244,9 @@ impl FlintApp {
         for event in events {
             match event {
                 Event::Key { key, pressed: true, modifiers, .. } => {
+                    if key == Key::Enter {
+                        pane.last_enter.set(Some(Instant::now()));
+                    }
                     if option_meta {
                         if let Some(bytes) = meta_letter(key, modifiers) {
                             write_all(&sinks, &bytes);
@@ -1287,7 +1430,7 @@ impl FlintApp {
             self.start_rename(i);
         }
         if let Some(i) = close {
-            self.close_tab(i, ctx);
+            self.ask_close_tab(i, ctx);
         }
     }
 
@@ -1362,6 +1505,13 @@ impl FlintApp {
 
         let mut rects = Vec::new();
         tab_layout.rects(area, &mut rects);
+        let zoomed = self.tabs[tab_index].zoomed;
+        if zoomed {
+            rects.retain(|(id, _)| *id == focused);
+            for (_, r) in rects.iter_mut() {
+                *r = area;
+            }
+        }
         self.last_rects.insert(tab_index, rects.clone());
         let mut pane_to_close: Option<PaneId> = None;
 
@@ -1370,6 +1520,9 @@ impl FlintApp {
 
         for (id, rect) in &rects {
             let is_focused = *id == focused;
+            if zoomed && is_focused {
+                painter.text(rect.right_top() + Vec2::new(-10.0, 8.0), egui::Align2::RIGHT_TOP, "Phóng to · ⌘⇧↵", FontId::proportional(11.0), pal.muted);
+            }
             let card_bg = if is_focused { pal.pane_active } else { pal.pane_inactive };
             painter.rect_filled(*rect, CARD_RADIUS, card_bg);
             // A lone pane has no neighbour to tell apart, so it gets no outline.
@@ -1576,7 +1729,7 @@ impl FlintApp {
 
         if let Some(id) = pane_to_close {
             self.tabs[tab_index].focused = id;
-            self.close_pane(ctx);
+            self.ask_close_pane(ctx);
         }
         ui.allocate_rect(full, Sense::hover());
     }
@@ -1863,6 +2016,11 @@ impl FlintApp {
                             *changed = true;
                             crate::util::set_secure_input(self.settings.secure_input);
                         }
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Báo khi lệnh dài chạy xong", Some("Khi lệnh chạy quá 10 giây và tab đó không được xem"), |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.notify_done).clicked();
                     });
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Shell", Some("Để trống để dùng shell đăng nhập"), |ui| {
@@ -2157,6 +2315,7 @@ impl FlintApp {
                             ("Rename Tab", "", PaneAction::RenameTab),
                             ("Clear", "⌘K", PaneAction::Clear),
                             ("Save Scrollback…", "⌘⇧S", PaneAction::Export),
+                            ("Zoom Pane", "⌘⇧↵", PaneAction::Zoom),
                         ] {
                             if widgets::menu_item_key(ui, &pal, label, key).clicked() {
                                 action = Some(act);
@@ -2199,7 +2358,8 @@ impl FlintApp {
             }
             PaneAction::SplitRight => self.split(ctx, true),
             PaneAction::SplitDown => self.split(ctx, false),
-            PaneAction::Close => self.close_pane(ctx),
+            PaneAction::Close => self.ask_close_pane(ctx),
+            PaneAction::Zoom => self.toggle_zoom(),
             PaneAction::RenameTab => self.start_rename(index),
             PaneAction::Clear => self.clear_focused(),
             PaneAction::Export => self.export_scrollback(),
@@ -2263,7 +2423,7 @@ impl FlintApp {
                 self.tabs[index].broadcast = !self.tabs[index].broadcast;
                 self.feature("broadcast");
             }
-            Some(MenuAction::Close) => self.close_tab(index, ctx),
+            Some(MenuAction::Close) => self.ask_close_tab(index, ctx),
             None => {}
         }
     }
@@ -2426,6 +2586,7 @@ impl eframe::App for FlintApp {
         self.find_bar_ui(ctx);
         self.tab_menu_ui(ctx);
         self.quit_dialog_ui(ctx);
+        self.close_confirm_ui(ctx);
         self.pane_menu_ui(ctx);
         self.settings_ui(ctx);
         self.update_offer_ui(ctx);

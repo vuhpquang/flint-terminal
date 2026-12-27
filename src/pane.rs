@@ -99,6 +99,8 @@ pub struct Pane {
     pub got_output: bool,
     /// Absolute lines (scrollback + screen row) where a command prompt started, see `PROMPT_MARK`.
     pub prompts: Vec<usize>,
+    /// When Enter was last pressed in this pane: a prompt after a long run means "command done".
+    pub last_enter: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl Pane {
@@ -172,6 +174,7 @@ impl Pane {
             spawned: std::time::Instant::now(),
             got_output: false,
             prompts: Vec::new(),
+            last_enter: std::cell::Cell::new(None),
         })
     }
 

@@ -77,6 +77,28 @@ pub fn play_bell() {
     }
 }
 
+/// A system notification. Sent without waiting; nothing is shown when the system refuses it.
+pub fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        // AppleScript strings: escape the backslash and the double quote.
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("osascript").arg("-e").arg(script).status();
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (title, body) = (title.to_string(), body.to_string());
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send").arg(title).arg(body).status();
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (title, body);
+}
+
 // Secure keyboard entry on macOS: while on, other apps cannot read the keys typed in Flint.
 // The system turns it off when Flint is not the frontmost app. Nothing elsewhere.
 #[cfg(target_os = "macos")]

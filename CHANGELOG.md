@@ -17,6 +17,9 @@
 - ⌘⇧S saves the scrollback of the focused pane to a text file in Downloads.
 - Custom terminal colours (Settings → Appearance): text, background and the 16 ANSI colours.
 - Secure keyboard entry (macOS, Settings → Terminal): other apps cannot read what you type in Flint.
+- Closing a pane or tab while a program runs in it asks first (⌘W, the × and the menus).
+- A command that ran for more than 10 seconds sends a notification when it ends in a tab you are not looking at (Settings → Terminal; needs the shell line for prompt marks).
+- ⌘⇧↵ zooms the focused pane to the full window and back. The other panes keep running.
 - Split panes: drag the divider between two panes to resize them. The sizes are kept across restarts.
 
 ## 0.2.0

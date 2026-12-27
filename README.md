@@ -19,6 +19,7 @@ A minimal, fast terminal. Vertical tabs, split panes, and a red dot when a tab n
 | ⌘↑ / ⌘↓ | Previous / next command prompt (needs the shell line in Settings → Terminal) |
 | ⌘⇧I | Send typing to every pane of the tab (toggle) |
 | ⌘⇧S | Save the focused pane's scrollback to a file |
+| ⌘⇧↵ | Zoom the focused pane (again to go back) |
 | ⌘⇧T | Reopen the last closed tab |
 | ⌘D / ⌘⇧D | Split right / split down |
 | ⌘⌥ arrows | Move focus between panes |

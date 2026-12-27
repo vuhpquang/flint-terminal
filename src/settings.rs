@@ -61,6 +61,8 @@ pub struct Settings {
     pub secure_input: bool,
     /// Custom terminal colours; `None` keeps the theme's own.
     pub term_colors: Option<TermColorSettings>,
+    /// Tell the user when a command that ran for a while finishes in a tab they are not looking at.
+    pub notify_done: bool,
 }
 
 /// Terminal colours as `#rrggbb` text: the foreground, the background and the 16 ANSI colours.
@@ -96,6 +98,7 @@ impl Default for Settings {
             editor: String::new(),
             secure_input: false,
             term_colors: None,
+            notify_done: true,
         }
     }
 }
