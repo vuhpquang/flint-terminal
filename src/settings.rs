@@ -63,6 +63,16 @@ pub struct Settings {
     pub term_colors: Option<TermColorSettings>,
     /// Tell the user when a command that ran for a while finishes in a tab they are not looking at.
     pub notify_done: bool,
+    /// Where the main window was: its outer position and inner size, in points. `None` on a first run.
+    pub window: Option<WindowGeometry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 /// Terminal colours as `#rrggbb` text: the foreground, the background and the 16 ANSI colours.
@@ -99,6 +109,7 @@ impl Default for Settings {
             secure_input: false,
             term_colors: None,
             notify_done: true,
+            window: None,
         }
     }
 }

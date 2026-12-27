@@ -155,6 +155,10 @@ pub struct FlintApp {
     /// Last session written to disk, so it is only rewritten when it changes.
     last_session_json: String,
     last_session_check: Instant,
+    /// Window geometry as last written to the settings file, and the position still to place.
+    geom_saved: Option<crate::settings::WindowGeometry>,
+    geom_pending: Option<Pos2>,
+    geom_placed: bool,
     /// Mouse button held down while the app in a pane asked for mouse reports.
     mouse_button: Option<u8>,
     /// The confirmation shown before the last tab (and so Flint) closes.
@@ -257,6 +261,9 @@ impl FlintApp {
             warm: None,
             last_session_json: String::new(),
             last_session_check: Instant::now(),
+            geom_saved: None,
+            geom_pending: None,
+            geom_placed: false,
             mouse_button: None,
             quit_prompt: false,
             quit_confirmed: false,
@@ -291,6 +298,9 @@ impl FlintApp {
             _ => app.new_tab_in(&cc.egui_ctx, None),
         }
         crate::profile::mark(process_start, "panes_started");
+        // Where the main window was. A ⌘N window starts a little lower and to the right, not on top.
+        let offset = if app.ephemeral { 28.0 } else { 0.0 };
+        app.geom_pending = app.settings.window.map(|g| Pos2::new(g.x + offset, g.y + offset));
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
         app.quit_prompt = std::env::var_os("FLINT_SHOW_QUIT").is_some();
@@ -614,6 +624,45 @@ impl FlintApp {
     }
 
     /// Close the focused pane; closes the tab when it was the last pane.
+    /// Put the window where it was. The position is only used if it is on the current screen
+    /// (the screen size is known from the second frame on); otherwise the system places it.
+    fn place_window(&mut self, ctx: &egui::Context) {
+        if self.geom_placed {
+            return;
+        }
+        let Some(screen) = ctx.input(|i| i.viewport().monitor_size) else { return };
+        self.geom_placed = true;
+        if let Some(p) = self.geom_pending.take() {
+            let on_screen = p.x >= 0.0 && p.y >= 0.0 && p.x < screen.x - 80.0 && p.y < screen.y - 80.0;
+            if on_screen {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
+            }
+        }
+    }
+
+    /// Write the main window's position and size to the settings file when they changed. A window
+    /// opened with ⌘N does not write: it would move the main window's place. The file is read
+    /// again first, so other settings are not overwritten with this window's copy.
+    fn remember_window(&mut self, ctx: &egui::Context) {
+        if self.ephemeral || !self.geom_placed || self.geom_pending.is_some() {
+            return;
+        }
+        let (outer, inner, fullscreen) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.fullscreen.unwrap_or(false))
+        });
+        // Full screen sizes are not the window's own: keep the last normal size.
+        let (Some(outer), Some(inner), false) = (outer, inner, fullscreen) else { return };
+        let g = crate::settings::WindowGeometry { x: outer.min.x, y: outer.min.y, w: inner.width(), h: inner.height() };
+        if self.geom_saved == Some(g) {
+            return;
+        }
+        self.geom_saved = Some(g);
+        let mut saved = Settings::load();
+        saved.window = Some(g);
+        saved.save();
+    }
+
     /// ⌘⇧↵: show the focused pane alone, or go back to the split. Needs at least two panes.
     fn toggle_zoom(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -2505,6 +2554,7 @@ fn ago(ts: i64) -> String {
 impl eframe::App for FlintApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        self.place_window(ctx);
         let system_dark = ctx.system_theme() != Some(egui::Theme::Light);
         let dark = self.settings.theme.is_dark(system_dark);
         self.pal = Palette::new(dark).with_custom(self.settings.term_colors.as_ref());
@@ -2604,6 +2654,7 @@ impl eframe::App for FlintApp {
         if self.last_session_check.elapsed() >= Duration::from_secs(2) {
             self.last_session_check = Instant::now();
             self.save_session();
+            self.remember_window(ctx);
         }
         self.telemetry.maybe_flush(false);
         if self.profile.enabled() {
