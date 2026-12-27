@@ -82,6 +82,9 @@ enum UpdateMsg {
     Installed(Result<(), InstallError>),
 }
 
+/// How many closed tabs ⌘⇧T can bring back in one session.
+const CLOSED_TABS_KEPT: usize = 10;
+
 pub struct FlintApp {
     settings: Settings,
     pal: Palette,
@@ -139,6 +142,8 @@ pub struct FlintApp {
     preedit: String,
     /// When each pane last rang the bell, for the flash.
     bell_flash: HashMap<PaneId, Instant>,
+    /// Folders of the tabs closed this session, most recent last (⌘⇧T reopens the last one).
+    closed_cwds: Vec<PathBuf>,
     /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     quit_key_taken: bool,
@@ -221,6 +226,7 @@ impl FlintApp {
             find: None,
             preedit: String::new(),
             bell_flash: HashMap::new(),
+            closed_cwds: Vec::new(),
             quit_key_taken: false,
             tab_press: None,
             tab_dragging: false,
@@ -580,6 +586,13 @@ impl FlintApp {
             self.quit_prompt = true;
             return;
         }
+        // Remember where the tab was, so ⌘⇧T can open it again in the same folder.
+        if let Some(cwd) = self.cwd_for(self.tabs[index].focused).filter(|p| p.is_dir()) {
+            self.closed_cwds.push(cwd);
+            if self.closed_cwds.len() > CLOSED_TABS_KEPT {
+                self.closed_cwds.remove(0);
+            }
+        }
         let tab = self.tabs.remove(index);
         let mut ids = Vec::new();
         tab.layout.panes(&mut ids);
@@ -845,6 +858,11 @@ impl FlintApp {
         }
         if consume(ctx, sc(cmd, Key::W)) {
             self.close_pane(ctx);
+        }
+        if consume(ctx, sc(cmd_shift, Key::T)) {
+            if let Some(cwd) = self.closed_cwds.pop() {
+                self.new_tab_in(ctx, Some(cwd));
+            }
         }
         // Shift first: egui lets a shortcut without Shift match a press that has Shift too,
         // so ⌘D would otherwise swallow ⌘⇧D.
@@ -1326,11 +1344,44 @@ impl FlintApp {
                 pane.term.lock().selection = None;
                 pane.paint.invalidate = true;
             }
+            // Double click selects a word, triple click a whole line (copied when copy-on-select is on).
+            if resp.double_clicked() || resp.triple_clicked() {
+                if let Some(pos) = pointer {
+                    let mut term = pane.term.lock();
+                    let offset = term.grid().display_offset();
+                    let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
+                    let kind = if resp.triple_clicked() { SelectionType::Lines } else { SelectionType::Semantic };
+                    term.selection = Some(Selection::new(kind, point, Side::Left));
+                    let text = term.selection_to_string();
+                    drop(term);
+                    if self.settings.copy_on_select {
+                        if let Some(text) = text.filter(|t| !t.is_empty()) {
+                            ctx.copy_text(text);
+                        }
+                    }
+                    pane.paint.invalidate = true;
+                }
+            }
             if resp.hovered() {
                 let delta = ctx.input(|i| i.raw_scroll_delta.y);
                 let lines = (delta / cell.y).round() as i32;
                 if lines != 0 {
-                    pane.term.lock().scroll_display(Scroll::Delta(lines));
+                    let mode = *pane.term.lock().mode();
+                    // A full-screen program (less, vim) with no mouse mode: the wheel presses the arrow keys,
+                    // as Terminal.app does, because the screen has no scrollback of its own.
+                    if mode.contains(TermMode::ALT_SCREEN) {
+                        let up = mode.contains(TermMode::APP_CURSOR);
+                        let key: &[u8] = match (lines > 0, up) {
+                            (true, true) => b"\x1bOA",
+                            (true, false) => b"\x1b[A",
+                            (false, true) => b"\x1bOB",
+                            (false, false) => b"\x1b[B",
+                        };
+                        let bytes: Vec<u8> = key.repeat(lines.unsigned_abs() as usize);
+                        pane.write(&bytes);
+                    } else {
+                        pane.term.lock().scroll_display(Scroll::Delta(lines));
+                    }
                 }
             }
         }

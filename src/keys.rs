@@ -3,6 +3,11 @@
 use egui::{Key, Modifiers};
 
 pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    // Shift+Enter and Option+Enter insert a newline in Claude Code (and other TUIs). Terminals
+    // without the kitty keyboard protocol send ESC + CR for them, so Flint does the same.
+    if key == Key::Enter && (mods.shift || mods.alt) {
+        return Some(b"\x1b\r".to_vec());
+    }
     // macOS editing keys, as Terminal.app sends them to the shell.
     if mods.alt {
         match key {
@@ -108,6 +113,9 @@ mod tests {
         assert_eq!(key_bytes(Key::C, ctrl, false).unwrap(), vec![3]);
         assert_eq!(key_bytes(Key::D, ctrl, false).unwrap(), vec![4]);
         assert_eq!(key_bytes(Key::Enter, Modifiers::NONE, false).unwrap(), b"\r");
+        // Shift+Enter inserts a newline in Claude Code: ESC + CR, not a submit.
+        assert_eq!(key_bytes(Key::Enter, Modifiers::SHIFT, false).unwrap(), b"\x1b\r");
+        assert_eq!(key_bytes(Key::Enter, Modifiers::ALT, false).unwrap(), b"\x1b\r");
         assert!(key_bytes(Key::A, Modifiers::NONE, false).is_none(), "plain letters come as text");
     }
 }

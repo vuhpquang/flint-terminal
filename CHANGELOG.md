@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Shift+Enter and Option+Enter insert a new line in Claude Code (they send ESC + Enter, as other terminals do).
+- Double-click selects a word, triple-click selects a line.
+- ⌘⇧T reopens the last closed tab in its folder (the last 10 closed tabs).
+- In less, vim and other full-screen programs, the scroll wheel moves the cursor through the text.
 - Split panes: drag the divider between two panes to resize them. The sizes are kept across restarts.
 
 ## 0.2.0
