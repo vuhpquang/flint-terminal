@@ -58,6 +58,21 @@ pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>>
     Some(fixed.to_vec())
 }
 
+/// Option+letter as Meta: ESC followed by the letter, so shells read Alt+b / Alt+f as word moves.
+/// Used only when the Option as Meta setting is on; otherwise Option types the composed character.
+pub fn meta_letter(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+    if !mods.alt || mods.command || mods.ctrl {
+        return None;
+    }
+    let name = format!("{key:?}");
+    let letter = match name.as_bytes() {
+        [c] if c.is_ascii_uppercase() => c.to_ascii_lowercase(),
+        [b'N', b'u', b'm', d] if d.is_ascii_digit() => *d,
+        _ => return None,
+    };
+    Some(vec![0x1b, letter])
+}
+
 /// Ctrl+letter and a few Ctrl+symbol combinations.
 fn control_byte(key: Key) -> Option<u8> {
     let name = format!("{key:?}");
@@ -105,6 +120,16 @@ mod tests {
     fn arrows_respect_application_cursor_mode() {
         assert_eq!(key_bytes(Key::ArrowUp, Modifiers::NONE, false).unwrap(), b"\x1b[A");
         assert_eq!(key_bytes(Key::ArrowUp, Modifiers::NONE, true).unwrap(), b"\x1bOA");
+    }
+
+    #[test]
+    fn option_as_meta_sends_escape_and_letter() {
+        assert_eq!(meta_letter(Key::B, Modifiers::ALT).unwrap(), b"\x1bb");
+        assert_eq!(meta_letter(Key::F, Modifiers::ALT).unwrap(), b"\x1bf");
+        assert_eq!(meta_letter(Key::Num7, Modifiers::ALT).unwrap(), b"\x1b7");
+        assert!(meta_letter(Key::B, Modifiers::NONE).is_none(), "no Option, no meta");
+        assert!(meta_letter(Key::Enter, Modifiers::ALT).is_none());
+        assert!(meta_letter(Key::B, Modifiers::ALT | Modifiers::COMMAND).is_none());
     }
 
     #[test]

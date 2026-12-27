@@ -46,6 +46,12 @@ pub struct Settings {
     pub shell: String,
     /// Copy the text as soon as a selection is made with the mouse.
     pub copy_on_select: bool,
+    /// Option sends ESC + the key (Meta), so Alt+b / Alt+f work in shells. Off: Option types symbols.
+    pub option_as_meta: bool,
+    /// Middle click pastes the clipboard, as on Linux.
+    pub middle_click_paste: bool,
+    /// The cursor blinks when idle. Off: it stays solid.
+    pub cursor_blink: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +72,9 @@ impl Default for Settings {
             cursor: CursorChoice::default(),
             shell: String::new(),
             copy_on_select: true,
+            option_as_meta: false,
+            middle_click_paste: false,
+            cursor_blink: true,
         }
     }
 }

@@ -16,7 +16,7 @@ use egui::{
 };
 use serde_json::json;
 
-use crate::keys::key_bytes;
+use crate::keys::{key_bytes, meta_letter};
 use crate::layout::{Layout, PaneId, neighbour};
 use crate::pane::{Pane, PaneOpts};
 use crate::fonts;
@@ -144,6 +144,9 @@ pub struct FlintApp {
     bell_flash: HashMap<PaneId, Instant>,
     /// Folders of the tabs closed this session, most recent last (⌘⇧T reopens the last one).
     closed_cwds: Vec<PathBuf>,
+    /// A window opened with ⌘N: it starts with one tab and does not write the session file,
+    /// so it never overwrites the tabs of the window that saved it.
+    ephemeral: bool,
     /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     quit_key_taken: bool,
@@ -227,6 +230,7 @@ impl FlintApp {
             preedit: String::new(),
             bell_flash: HashMap::new(),
             closed_cwds: Vec::new(),
+            ephemeral: std::env::args().any(|a| a == "--new-window"),
             quit_key_taken: false,
             tab_press: None,
             tab_dragging: false,
@@ -245,9 +249,9 @@ impl FlintApp {
         }
         install_fonts(&cc.egui_ctx, &app.settings.font_family, app.font_db.as_ref());
         crate::profile::mark(process_start, "fonts_installed");
-        match Session::load() {
-            Some(session) => app.restore(&cc.egui_ctx, session),
-            None => app.new_tab_in(&cc.egui_ctx, None),
+        match (app.ephemeral, Session::load()) {
+            (false, Some(session)) => app.restore(&cc.egui_ctx, session),
+            _ => app.new_tab_in(&cc.egui_ctx, None),
         }
         crate::profile::mark(process_start, "panes_started");
         // Testing aid: open Settings at start (used for screenshots).
@@ -493,6 +497,9 @@ impl FlintApp {
 
     /// Write the session when it changed (checked every couple of seconds), and on quit.
     fn save_session(&mut self) {
+        if self.ephemeral {
+            return;
+        }
         let session = self.snapshot();
         session.save_if_changed(&mut self.last_session_json);
     }
@@ -530,6 +537,9 @@ impl FlintApp {
 
     /// The cursor is solid while typing, then blinks every half second.
     fn cursor_on(&self) -> bool {
+        if !self.settings.cursor_blink {
+            return true;
+        }
         self.last_input.elapsed() < Duration::from_millis(800) || (self.started_at.elapsed().as_millis() / 530) % 2 == 0
     }
 
@@ -859,6 +869,9 @@ impl FlintApp {
         if consume(ctx, sc(cmd, Key::W)) {
             self.close_pane(ctx);
         }
+        if consume(ctx, sc(cmd, Key::N)) {
+            self.new_window();
+        }
         if consume(ctx, sc(cmd_shift, Key::T)) {
             if let Some(cwd) = self.closed_cwds.pop() {
                 self.new_tab_in(ctx, Some(cwd));
@@ -941,6 +954,15 @@ impl FlintApp {
         }
     }
 
+    /// ⌘N: a second copy of Flint with one new tab. It is a separate process, so each window
+    /// has its own terminals; settings are read when it starts.
+    fn new_window(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            // Not waited for: the child lives on its own, and Flint does not have to stay open for it.
+            let _ = std::process::Command::new(exe).arg("--new-window").spawn();
+        }
+    }
+
     fn move_focus(&mut self, dx: f32, dy: f32) {
         // Layout rects are recomputed while painting; reuse the last frame's answer.
         let Some(tab) = self.tabs.get(self.active) else { return };
@@ -964,13 +986,25 @@ impl FlintApp {
             pane.term.lock().scroll_display(Scroll::Bottom);
             self.last_input = Instant::now();
         }
+        // With Option as Meta, Option+letter arrives as a key press (ESC + letter) and also as the
+        // composed character in a text event; the text event is dropped in that frame.
+        let option_meta = self.settings.option_as_meta;
+        let meta_frame = option_meta
+            && events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if meta_letter(*key, *modifiers).is_some()));
         for event in events {
             match event {
                 Event::Key { key, pressed: true, modifiers, .. } => {
+                    if option_meta {
+                        if let Some(bytes) = meta_letter(key, modifiers) {
+                            pane.write(&bytes);
+                            continue;
+                        }
+                    }
                     if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
                         pane.write(&bytes);
                     }
                 }
+                Event::Text(_) if meta_frame => {}
                 Event::Text(text) => pane.write(text.as_bytes()),
                 // Input methods (Telex, Unikey, …) deliver the finished text as a commit.
                 Event::Ime(egui::ImeEvent::Commit(text)) => {
@@ -978,16 +1012,7 @@ impl FlintApp {
                     pane.write(text.as_bytes());
                 }
                 Event::Ime(egui::ImeEvent::Preedit(text)) => self.preedit = text,
-                Event::Paste(text) => {
-                    let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-                    if bracketed {
-                        // An ESC in the pasted text could end the paste early; drop them.
-                        let clean = text.replace('\x1b', "");
-                        pane.write(format!("\x1b[200~{clean}\x1b[201~").as_bytes());
-                    } else {
-                        pane.write(text.as_bytes());
-                    }
-                }
+                Event::Paste(text) => write_paste(pane, &text),
                 // Elsewhere Ctrl+C is the interrupt key and Ctrl+Shift+C copies; Ctrl+X is a shell key too.
                 Event::Copy if cfg!(target_os = "macos") || ctx.input(|i| i.modifiers.shift) => {
                     let text = pane.term.lock().selection_to_string();
@@ -1300,7 +1325,11 @@ impl FlintApp {
                 if let (Some(pos), Some(pane)) = (resp.interact_pointer_pos(), self.panes.get(id)) {
                     let offset = pane.term.lock().grid().display_offset();
                     let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
-                    if let Some(url) = url_at(&pane.term.lock(), point) {
+                    // A link the program declared (OSC 8) wins over a URL typed in the text.
+                    let declared = pane.term.lock().grid()[point].hyperlink();
+                    if let Some(link) = declared {
+                        crate::util::open_url(link.uri());
+                    } else if let Some(url) = url_at(&pane.term.lock(), point) {
                         crate::util::open_url(&url);
                     }
                 }
@@ -1344,6 +1373,12 @@ impl FlintApp {
                 pane.term.lock().selection = None;
                 pane.paint.invalidate = true;
             }
+            // Middle click pastes the clipboard (a setting; off by default).
+            if self.settings.middle_click_paste && resp.clicked_by(egui::PointerButton::Middle) {
+                if let Some(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty()) {
+                    write_paste(pane, &text);
+                }
+            }
             // Double click selects a word, triple click a whole line (copied when copy-on-select is on).
             if resp.double_clicked() || resp.triple_clicked() {
                 if let Some(pos) = pointer {
@@ -1370,15 +1405,7 @@ impl FlintApp {
                     // A full-screen program (less, vim) with no mouse mode: the wheel presses the arrow keys,
                     // as Terminal.app does, because the screen has no scrollback of its own.
                     if mode.contains(TermMode::ALT_SCREEN) {
-                        let up = mode.contains(TermMode::APP_CURSOR);
-                        let key: &[u8] = match (lines > 0, up) {
-                            (true, true) => b"\x1bOA",
-                            (true, false) => b"\x1b[A",
-                            (false, true) => b"\x1bOB",
-                            (false, false) => b"\x1b[B",
-                        };
-                        let bytes: Vec<u8> = key.repeat(lines.unsigned_abs() as usize);
-                        pane.write(&bytes);
+                        pane.write(&wheel_arrows(lines, mode.contains(TermMode::APP_CURSOR)));
                     } else {
                         pane.term.lock().scroll_display(Scroll::Delta(lines));
                     }
@@ -1630,6 +1657,18 @@ impl FlintApp {
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Sao chép khi chọn", Some("Chọn bằng chuột là chép luôn vào clipboard"), |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.copy_on_select).clicked();
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Nhấp nháy con trỏ", Some("Tắt thì con trỏ luôn hiện"), |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.cursor_blink).clicked();
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Option như Meta", Some("Option + chữ gửi ESC + chữ, để Alt+b / Alt+f đi lùi/tiến theo từ"), |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.option_as_meta).clicked();
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Chuột giữa để dán", Some("Bấm nút giữa chuột để dán clipboard"), |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.middle_click_paste).clicked();
                     });
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Shell", Some("Để trống để dùng shell đăng nhập"), |ui| {
@@ -2298,6 +2337,30 @@ fn push_mouse(out: &mut Vec<u8>, sgr: bool, code: u8, col: usize, row: usize, pr
 }
 
 /// A word of a terminal row that is a web link, when the cell at `point` lies inside one.
+/// Arrow keys for a wheel turn in a full-screen program: `lines` > 0 is up. Application cursor mode
+/// uses the SS3 form the program asked for.
+fn wheel_arrows(lines: i32, app_cursor: bool) -> Vec<u8> {
+    let key: &[u8] = match (lines > 0, app_cursor) {
+        (true, true) => b"\x1bOA",
+        (true, false) => b"\x1b[A",
+        (false, true) => b"\x1bOB",
+        (false, false) => b"\x1b[B",
+    };
+    key.repeat(lines.unsigned_abs() as usize)
+}
+
+/// Send pasted text to the shell. With bracketed paste on, the shell gets it between the markers.
+fn write_paste(pane: &Pane, text: &str) {
+    let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+    if bracketed {
+        // An ESC in the pasted text could end the paste early; drop them.
+        let clean = text.replace('\x1b', "");
+        pane.write(format!("\x1b[200~{clean}\x1b[201~").as_bytes());
+    } else {
+        pane.write(text.as_bytes());
+    }
+}
+
 fn url_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) -> Option<String> {
     let grid = term.grid();
     let cols = grid.columns();
@@ -2373,4 +2436,18 @@ fn take_quit_key_from_menu() -> bool {
 /// The home folder, the default folder of a new tab.
 fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::wheel_arrows;
+
+    #[test]
+    fn wheel_turns_become_arrow_presses() {
+        assert_eq!(wheel_arrows(2, false), b"\x1b[A\x1b[A");
+        assert_eq!(wheel_arrows(-1, false), b"\x1b[B");
+        assert_eq!(wheel_arrows(1, true), b"\x1bOA");
+        assert_eq!(wheel_arrows(-3, true), b"\x1bOB\x1bOB\x1bOB");
+        assert!(wheel_arrows(0, false).is_empty());
+    }
 }

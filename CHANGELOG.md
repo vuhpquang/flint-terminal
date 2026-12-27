@@ -6,6 +6,9 @@
 - Double-click selects a word, triple-click selects a line.
 - ⌘⇧T reopens the last closed tab in its folder (the last 10 closed tabs).
 - In less, vim and other full-screen programs, the scroll wheel moves the cursor through the text.
+- ⌘N opens a new window (a second Flint process with one tab; it does not change the saved tabs).
+- Links a program declares (OSC 8) open with ⌘-click.
+- Settings → Terminal: Option as Meta (Alt+b / Alt+f in shells), middle click to paste, and cursor blink on or off.
 - Split panes: drag the divider between two panes to resize them. The sizes are kept across restarts.
 
 ## 0.2.0

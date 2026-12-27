@@ -15,6 +15,7 @@ A minimal, fast terminal. Vertical tabs, split panes, and a red dot when a tab n
 | --- | --- |
 | ⌘T | New tab |
 | ⌘W | Close pane (closes the tab when it is the last pane) |
+| ⌘N | New window |
 | ⌘⇧T | Reopen the last closed tab |
 | ⌘D / ⌘⇧D | Split right / split down |
 | ⌘⌥ arrows | Move focus between panes |
