@@ -37,11 +37,18 @@ pub fn iso_now() -> String {
     )
 }
 
-/// Open a web link in the default browser. Only http and https links are passed on: the text
-/// comes from the terminal, so anything else (file:, custom schemes) is refused. Windows is not
-/// supported yet, so there the call does nothing.
+/// Whether a terminal-supplied text may be opened as a link: http or https only, with no
+/// whitespace or control characters. Every caller of `open_url` goes through this check.
+pub fn url_allowed(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Open a web link in the default browser. The text comes from the terminal, so it is checked by
+/// `url_allowed` first (file:, custom schemes and anything with control characters are refused).
+/// The URL is passed as one argument, never through a shell.
 pub fn open_url(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
+    if !url_allowed(url) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -263,5 +270,22 @@ mod cwd_tests {
     fn cwd_of_reads_this_process_directory() {
         let here = std::env::current_dir().unwrap();
         assert_eq!(super::cwd_of(std::process::id()).as_deref(), Some(here.as_path()));
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::url_allowed;
+
+    #[test]
+    fn only_plain_web_links_are_allowed() {
+        assert!(url_allowed("https://example.com/a?b=c"));
+        assert!(url_allowed("http://localhost:8080"));
+        assert!(!url_allowed("file:///etc/passwd"));
+        assert!(!url_allowed("-psomething"));
+        assert!(!url_allowed("javascript:alert(1)"));
+        assert!(!url_allowed("https://example.com/\x07bell"));
+        assert!(!url_allowed("https://example.com/ with space"));
+        assert!(!url_allowed("https://example.com/\nnext"));
     }
 }
