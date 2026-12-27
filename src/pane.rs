@@ -97,6 +97,8 @@ pub struct Pane {
     /// When the shell was started, and whether its first output has arrived (profiling).
     pub spawned: std::time::Instant,
     pub got_output: bool,
+    /// Absolute lines (scrollback + screen row) where a command prompt started, see `PROMPT_MARK`.
+    pub prompts: Vec<usize>,
 }
 
 impl Pane {
@@ -115,6 +117,8 @@ impl Pane {
             Config {
                 scrolling_history: opts.scrollback,
                 default_cursor_style: CursorStyle { shape: opts.cursor, blinking: false },
+                // Programs may ask for the kitty keyboard protocol (CSI > 1 u); see keys::kitty_bytes.
+                kitty_keyboard: true,
                 ..Config::default()
             },
             &Dims { cols, rows },
@@ -167,6 +171,7 @@ impl Pane {
             visible,
             spawned: std::time::Instant::now(),
             got_output: false,
+            prompts: Vec::new(),
         })
     }
 

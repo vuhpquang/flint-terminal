@@ -16,7 +16,7 @@ use egui::{
 };
 use serde_json::json;
 
-use crate::keys::{key_bytes, meta_letter};
+use crate::keys::{key_bytes, kitty_bytes, meta_letter};
 use crate::layout::{Layout, PaneId, neighbour};
 use crate::pane::{Pane, PaneOpts};
 use crate::fonts;
@@ -30,7 +30,7 @@ use crate::profile::Profile;
 use crate::render;
 use crate::settings::Settings;
 use crate::telemetry::Telemetry;
-use crate::theme::{Palette, ThemeMode};
+use crate::theme::{self, Palette, ThemeMode};
 use crate::updater::{self, InstallError, Release};
 use crate::util::{cwd_of, foreground_program, git_branch, now_secs, shell_of, short_name};
 
@@ -52,10 +52,12 @@ enum PaneAction {
     Close,
     RenameTab,
     Clear,
+    Export,
 }
 
 enum MenuAction {
     Rename,
+    Broadcast,
     Split(bool),
     Close,
 }
@@ -67,6 +69,8 @@ pub struct Tab {
     pub focused: PaneId,
     /// The red dot: something happened here while another tab was in front.
     pub attention: bool,
+    /// Typing goes to every pane of the tab (⌘⇧I).
+    pub broadcast: bool,
 }
 
 /// Per-pane facts read off the UI thread: working directory and git branch.
@@ -81,6 +85,15 @@ enum UpdateMsg {
     Checked { manual: bool, result: Result<Option<Release>, String> },
     Installed(Result<(), InstallError>),
 }
+
+/// The title a shell's prompt hook sets before each prompt (see the Settings → Terminal snippet).
+/// Flint reads it as "a prompt starts here" and keeps it out of the tab title.
+const PROMPT_MARK: &str = "flint:prompt";
+/// Prompts remembered per pane for ⌘↑ / ⌘↓.
+const MAX_PROMPTS: usize = 1000;
+
+/// The shell snippet that sets `PROMPT_MARK` before each prompt, for zsh and bash.
+const PROMPT_SNIPPET: &str = "# zsh (~/.zshrc)\nflint_prompt() { printf '\\033]2;flint:prompt\\007' }\nautoload -Uz add-zsh-hook && add-zsh-hook precmd flint_prompt\n\n# bash (~/.bashrc)\nPROMPT_COMMAND='printf \"\\033]2;flint:prompt\\007\"'\"${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"";
 
 /// How many closed tabs ⌘⇧T can bring back in one session.
 const CLOSED_TABS_KEPT: usize = 10;
@@ -144,6 +157,8 @@ pub struct FlintApp {
     bell_flash: HashMap<PaneId, Instant>,
     /// Folders of the tabs closed this session, most recent last (⌘⇧T reopens the last one).
     closed_cwds: Vec<PathBuf>,
+    /// When the bell last made a sound (at most one a second).
+    last_bell: Option<Instant>,
     /// A window opened with ⌘N: it starts with one tab and does not write the session file,
     /// so it never overwrites the tabs of the window that saved it.
     ephemeral: bool,
@@ -216,7 +231,12 @@ impl FlintApp {
             mouse_pane: None,
             applied_dark: None,
             renaming: None,
-            settings_page: SettingsPage::General,
+            // Testing aid (screenshots): FLINT_SETTINGS_PAGE=terminal|appearance opens that page.
+            settings_page: match std::env::var("FLINT_SETTINGS_PAGE").as_deref() {
+                Ok("terminal") => SettingsPage::Terminal,
+                Ok("appearance") => SettingsPage::Appearance,
+                _ => SettingsPage::General,
+            },
             tab_menu: None,
             pane_menu: None,
             pending: HashMap::new(),
@@ -230,6 +250,7 @@ impl FlintApp {
             preedit: String::new(),
             bell_flash: HashMap::new(),
             closed_cwds: Vec::new(),
+            last_bell: None,
             ephemeral: std::env::args().any(|a| a == "--new-window"),
             quit_key_taken: false,
             tab_press: None,
@@ -248,6 +269,7 @@ impl FlintApp {
             app.font_db = Some(fonts::load_database());
         }
         install_fonts(&cc.egui_ctx, &app.settings.font_family, app.font_db.as_ref());
+        crate::util::set_secure_input(app.settings.secure_input);
         crate::profile::mark(process_start, "fonts_installed");
         match (app.ephemeral, Session::load()) {
             (false, Some(session)) => app.restore(&cc.egui_ctx, session),
@@ -372,7 +394,7 @@ impl FlintApp {
             let mut leaves = Vec::new();
             let layout = self.declare_layout(&tab.layout, &mut leaves);
             let Some(focused) = leaves.get(tab.focused).or(leaves.first()).copied() else { continue };
-            self.tabs.push(Tab { custom_title: tab.title, layout, focused, attention: false });
+            self.tabs.push(Tab { custom_title: tab.title, layout, focused, attention: false, broadcast: false });
         }
         if self.tabs.is_empty() {
             self.new_tab_in(ctx, None);
@@ -511,6 +533,7 @@ impl FlintApp {
                 layout: Layout::Leaf(id),
                 focused: id,
                 attention: false,
+                broadcast: false,
             });
             self.active = self.tabs.len() - 1;
         }
@@ -636,6 +659,22 @@ impl FlintApp {
                 ids.contains(&id)
             });
             match event {
+                // The shell's prompt hook sets this title before each prompt: remember the line, keep the title.
+                TermEvent::Title(t) if t == PROMPT_MARK => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        let at = {
+                            let term = p.term.lock();
+                            let grid = term.grid();
+                            grid.history_size() + grid.cursor.point.line.0.max(0) as usize
+                        };
+                        if p.prompts.last() != Some(&at) {
+                            p.prompts.push(at);
+                            if p.prompts.len() > MAX_PROMPTS {
+                                p.prompts.remove(0);
+                            }
+                        }
+                    }
+                }
                 TermEvent::Title(t) => {
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.title = Some(t);
@@ -663,6 +702,10 @@ impl FlintApp {
                 TermEvent::Bell => {
                     self.bell_flash.insert(id, Instant::now());
                     self.mark_attention(tab_index);
+                    if self.settings.bell_sound && self.last_bell.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        self.last_bell = Some(Instant::now());
+                        crate::util::play_bell();
+                    }
                 }
                 TermEvent::ChildExit(_) | TermEvent::Exit => {
                     if let Some(p) = self.panes.get_mut(&id) {
@@ -872,6 +915,21 @@ impl FlintApp {
         if consume(ctx, sc(cmd, Key::N)) {
             self.new_window();
         }
+        if consume(ctx, sc(cmd, Key::ArrowUp)) {
+            self.jump_prompt(true);
+        }
+        if consume(ctx, sc(cmd, Key::ArrowDown)) {
+            self.jump_prompt(false);
+        }
+        if consume(ctx, sc(cmd_shift, Key::I)) {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.broadcast = !tab.broadcast;
+            }
+            self.feature("broadcast");
+        }
+        if consume(ctx, sc(cmd_shift, Key::S)) {
+            self.export_scrollback();
+        }
         if consume(ctx, sc(cmd_shift, Key::T)) {
             if let Some(cwd) = self.closed_cwds.pop() {
                 self.new_tab_in(ctx, Some(cwd));
@@ -963,6 +1021,46 @@ impl FlintApp {
         }
     }
 
+    /// ⌘↑ / ⌘↓: scroll the focused pane to the previous / next command prompt. Down past the
+    /// last prompt goes to the bottom.
+    fn jump_prompt(&mut self, up: bool) {
+        self.feature("prompt_jump");
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(pane) = self.panes.get(&tab.focused) else { return };
+        let mut term = pane.term.lock();
+        let history = term.grid().history_size() as i64;
+        let offset = term.grid().display_offset() as i64;
+        if let Some(target) = prompt_offset(up, &pane.prompts, history, offset) {
+            term.scroll_display(Scroll::Delta((target - offset) as i32));
+        }
+    }
+
+    /// Save the focused pane's scrollback and screen to a text file in Downloads, then show it.
+    fn export_scrollback(&mut self) {
+        self.feature("export_scrollback");
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(pane) = self.panes.get(&tab.focused) else { return };
+        let text = {
+            let term = pane.term.lock();
+            let grid = term.grid();
+            let mut lines: Vec<String> = (-(grid.history_size() as i32)..pane.rows as i32)
+                .map(|line| {
+                    let row: String = (0..pane.cols).map(|c| grid[Line(line)][Column(c)].c).collect();
+                    row.trim_end().to_string()
+                })
+                .collect();
+            while lines.last().is_some_and(|l| l.is_empty()) {
+                lines.pop();
+            }
+            lines.join("\n")
+        };
+        let dir = dirs::download_dir().unwrap_or_else(home_dir);
+        let path = dir.join(format!("Flint-{}.txt", crate::util::now_secs()));
+        if std::fs::write(&path, text + "\n").is_ok() {
+            crate::util::reveal(&path);
+        }
+    }
+
     fn move_focus(&mut self, dx: f32, dy: f32) {
         // Layout rects are recomputed while painting; reuse the last frame's answer.
         let Some(tab) = self.tabs.get(self.active) else { return };
@@ -979,11 +1077,23 @@ impl FlintApp {
         let events = ctx.input(|i| i.events.clone());
         let Some(tab) = self.tabs.get(self.active) else { return };
         let focused = tab.focused;
+        // Broadcast: every pane of the tab gets what is typed; otherwise only the focused pane.
+        let targets: Vec<PaneId> = if tab.broadcast {
+            let mut ids = Vec::new();
+            tab.layout.panes(&mut ids);
+            ids
+        } else {
+            vec![focused]
+        };
+        let sinks: Vec<&Pane> = targets.iter().filter_map(|id| self.panes.get(id)).collect();
         let Some(pane) = self.panes.get(&focused) else { return };
         let app_cursor = pane.term.lock().mode().contains(TermMode::APP_CURSOR);
+        let kitty = pane.term.lock().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES);
         // Typing goes to the bottom of the output, as in every terminal.
         if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_))) {
-            pane.term.lock().scroll_display(Scroll::Bottom);
+            for p in &sinks {
+                p.term.lock().scroll_display(Scroll::Bottom);
+            }
             self.last_input = Instant::now();
         }
         // With Option as Meta, Option+letter arrives as a key press (ESC + letter) and also as the
@@ -996,23 +1106,34 @@ impl FlintApp {
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     if option_meta {
                         if let Some(bytes) = meta_letter(key, modifiers) {
-                            pane.write(&bytes);
+                            write_all(&sinks, &bytes);
+                            continue;
+                        }
+                    }
+                    // A program that asked for the kitty protocol gets Shift+Enter and friends unambiguously.
+                    if kitty {
+                        if let Some(bytes) = kitty_bytes(key, modifiers) {
+                            write_all(&sinks, &bytes);
                             continue;
                         }
                     }
                     if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
-                        pane.write(&bytes);
+                        write_all(&sinks, &bytes);
                     }
                 }
                 Event::Text(_) if meta_frame => {}
-                Event::Text(text) => pane.write(text.as_bytes()),
+                Event::Text(text) => write_all(&sinks, text.as_bytes()),
                 // Input methods (Telex, Unikey, …) deliver the finished text as a commit.
                 Event::Ime(egui::ImeEvent::Commit(text)) => {
                     self.preedit.clear();
-                    pane.write(text.as_bytes());
+                    write_all(&sinks, text.as_bytes());
                 }
                 Event::Ime(egui::ImeEvent::Preedit(text)) => self.preedit = text,
-                Event::Paste(text) => write_paste(pane, &text),
+                Event::Paste(text) => {
+                    for p in &sinks {
+                        write_paste(p, &text);
+                    }
+                }
                 // Elsewhere Ctrl+C is the interrupt key and Ctrl+Shift+C copies; Ctrl+X is a shell key too.
                 Event::Copy if cfg!(target_os = "macos") || ctx.input(|i| i.modifiers.shift) => {
                     let text = pane.term.lock().selection_to_string();
@@ -1020,8 +1141,8 @@ impl FlintApp {
                         ctx.copy_text(text);
                     }
                 }
-                Event::Copy => pane.write(b"\x03"),
-                Event::Cut if !cfg!(target_os = "macos") => pane.write(b"\x18"),
+                Event::Copy => write_all(&sinks, b"\x03"),
+                Event::Cut if !cfg!(target_os = "macos") => write_all(&sinks, b"\x18"),
                 _ => {}
             }
         }
@@ -1320,17 +1441,31 @@ impl FlintApp {
                     }
                 }
             }
-            // ⌘-click opens a web link under the pointer.
-            if resp.clicked() && ctx.input(|i| i.modifiers.command) {
-                if let (Some(pos), Some(pane)) = (resp.interact_pointer_pos(), self.panes.get(id)) {
-                    let offset = pane.term.lock().grid().display_offset();
-                    let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
-                    // A link the program declared (OSC 8) wins over a URL typed in the text.
-                    let declared = pane.term.lock().grid()[point].hyperlink();
-                    if let Some(link) = declared {
-                        crate::util::open_url(link.uri());
-                    } else if let Some(url) = url_at(&pane.term.lock(), point) {
-                        crate::util::open_url(&url);
+            // Links (web addresses, OSC 8 links, file paths) are underlined under the pointer with
+            // the hand cursor; ⌘-click opens them.
+            let hover_link = ui.input(|i| i.pointer.hover_pos()).filter(|_| resp.hovered()).and_then(|pos| {
+                let pane = self.panes.get(id)?;
+                let term = pane.term.lock();
+                let offset = term.grid().display_offset();
+                let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
+                link_at(&term, point, pane.cwd.as_deref()).map(|link| (link, offset))
+            });
+            if let Some((link, offset)) = hover_link {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                let row = link.line.0 + offset as i32;
+                if row >= 0 {
+                    let y = text_rect.min.y + (row as f32 + 1.0) * cell.y - 1.0;
+                    let x0 = text_rect.min.x + link.start as f32 * cell.x;
+                    let x1 = text_rect.min.x + link.end as f32 * cell.x;
+                    painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, pal.accent));
+                }
+                if resp.clicked() && ctx.input(|i| i.modifiers.command) {
+                    match link.action {
+                        LinkAction::Url(url) => crate::util::open_url(&url),
+                        LinkAction::File { path, line } => {
+                            self.feature("open_file");
+                            crate::util::open_in_editor(&path, line, &self.settings.editor);
+                        }
                     }
                 }
             }
@@ -1636,6 +1771,47 @@ impl FlintApp {
                         );
                     });
                 });
+                section_label(ui, pal, "MÀU TERMINAL");
+                widgets::card(ui, pal, |ui| {
+                    let custom = self.settings.term_colors.is_some();
+                    widgets::row(ui, pal, "Màu tùy chỉnh", Some("Áp dụng cho cả sáng và tối; khung cửa sổ giữ màu của giao diện"), |ui| {
+                        if widgets::toggle(ui, pal, &mut { custom }).clicked() {
+                            *changed = true;
+                            self.settings.term_colors = if custom {
+                                None
+                            } else {
+                                Some(crate::settings::TermColorSettings {
+                                    fg: theme::hex_of(pal.term_fg()),
+                                    bg: theme::hex_of(pal.term_bg()),
+                                    ansi: pal.ansi.iter().map(|c| theme::hex_of(*c)).collect(),
+                                })
+                            };
+                        }
+                    });
+                    if let Some(colors) = self.settings.term_colors.as_mut() {
+                        widgets::divider(ui, pal);
+                        widgets::row(ui, pal, "Chữ và nền", None, |ui| {
+                            *changed |= hex_button(ui, &mut colors.fg);
+                            *changed |= hex_button(ui, &mut colors.bg);
+                        });
+                        widgets::divider(ui, pal);
+                        widgets::row(ui, pal, "16 màu ANSI", None, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for hex in colors.ansi.iter_mut() {
+                                    *changed |= hex_button(ui, hex);
+                                }
+                            });
+                        });
+                        widgets::divider(ui, pal);
+                        widgets::row(ui, pal, "Về mặc định", None, |ui| {
+                            if ui.button("Khôi phục").clicked() {
+                                self.settings.term_colors = None;
+                                *changed = true;
+                            }
+                        });
+                    }
+                });
+                self.pal = Palette::new(self.pal.dark).with_custom(self.settings.term_colors.as_ref());
             }
             SettingsPage::Terminal => {
                 section_label(ui, pal, "TERMINAL");
@@ -1671,11 +1847,37 @@ impl FlintApp {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.middle_click_paste).clicked();
                     });
                     widgets::divider(ui, pal);
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Âm thanh khi có chuông", Some("Tối đa một tiếng mỗi giây"), |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.bell_sound).clicked();
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Mở file bằng", Some("Lệnh cho link file:dòng. {file} và {line} được thay. Để trống: trình soạn thảo mặc định"), |ui| {
+                        *changed |= ui
+                            .add(egui::TextEdit::singleline(&mut self.settings.editor).desired_width(200.0).hint_text("code -g {file}:{line}"))
+                            .changed();
+                    });
+                    widgets::divider(ui, pal);
+                    widgets::row(ui, pal, "Khóa bàn phím", Some("Chặn app khác đọc phím khi bạn gõ trong Flint (macOS)"), |ui| {
+                        if widgets::toggle(ui, pal, &mut self.settings.secure_input).clicked() {
+                            *changed = true;
+                            crate::util::set_secure_input(self.settings.secure_input);
+                        }
+                    });
+                    widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Shell", Some("Để trống để dùng shell đăng nhập"), |ui| {
                         *changed |= ui
                             .add(egui::TextEdit::singleline(&mut self.settings.shell).desired_width(180.0).hint_text("/bin/zsh"))
                             .changed();
                     });
+                });
+                section_label(ui, pal, "NHẢY GIỮA LỆNH");
+                widgets::card(ui, pal, |ui| {
+                    ui.label("⌘↑ và ⌘↓ nhảy tới lệnh trước và sau. Thêm đoạn này vào cấu hình shell, rồi mở shell mới:");
+                    ui.add(egui::Label::new(egui::RichText::new(PROMPT_SNIPPET).monospace()).wrap());
+                    if ui.button("Sao chép").clicked() {
+                        ui.ctx().copy_text(PROMPT_SNIPPET.to_string());
+                    }
                 });
             }
             SettingsPage::Updates => {
@@ -1954,6 +2156,7 @@ impl FlintApp {
                         for (label, key, act) in [
                             ("Rename Tab", "", PaneAction::RenameTab),
                             ("Clear", "⌘K", PaneAction::Clear),
+                            ("Save Scrollback…", "⌘⇧S", PaneAction::Export),
                         ] {
                             if widgets::menu_item_key(ui, &pal, label, key).clicked() {
                                 action = Some(act);
@@ -1999,6 +2202,7 @@ impl FlintApp {
             PaneAction::Close => self.close_pane(ctx),
             PaneAction::RenameTab => self.start_rename(index),
             PaneAction::Clear => self.clear_focused(),
+            PaneAction::Export => self.export_scrollback(),
         }
     }
 
@@ -2031,6 +2235,11 @@ impl FlintApp {
                         if widgets::menu_item(ui, &pal, "Chia xuống dưới", false).clicked() {
                             action = Some(MenuAction::Split(false));
                         }
+                        let broadcasting = self.tabs[index].broadcast;
+                        let broadcast_label = if broadcasting { "Tắt gửi lệnh tới mọi pane" } else { "Gửi lệnh tới mọi pane" };
+                        if widgets::menu_item(ui, &pal, broadcast_label, false).clicked() {
+                            action = Some(MenuAction::Broadcast);
+                        }
                         ui.add_space(4.0);
                         if widgets::menu_item(ui, &pal, "Đóng tab", true).clicked() {
                             action = Some(MenuAction::Close);
@@ -2049,6 +2258,10 @@ impl FlintApp {
             Some(MenuAction::Split(vertical)) => {
                 self.select_tab(index);
                 self.split(ctx, vertical);
+            }
+            Some(MenuAction::Broadcast) => {
+                self.tabs[index].broadcast = !self.tabs[index].broadcast;
+                self.feature("broadcast");
             }
             Some(MenuAction::Close) => self.close_tab(index, ctx),
             None => {}
@@ -2134,9 +2347,7 @@ impl eframe::App for FlintApp {
         let frame_start = Instant::now();
         let system_dark = ctx.system_theme() != Some(egui::Theme::Light);
         let dark = self.settings.theme.is_dark(system_dark);
-        if dark != self.pal.dark {
-            self.pal = Palette::new(dark);
-        }
+        self.pal = Palette::new(dark).with_custom(self.settings.term_colors.as_ref());
         let pal = self.pal;
         if self.applied_dark != Some(dark) {
             self.applied_dark = Some(dark);
@@ -2241,6 +2452,7 @@ impl eframe::App for FlintApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::util::set_secure_input(false);
         self.save_session();
         self.telemetry.maybe_flush(true);
     }
@@ -2349,6 +2561,24 @@ fn wheel_arrows(lines: i32, app_cursor: bool) -> Vec<u8> {
     key.repeat(lines.unsigned_abs() as usize)
 }
 
+/// A colour button for a `#rrggbb` setting. True when the colour changed.
+fn hex_button(ui: &mut egui::Ui, hex: &mut String) -> bool {
+    let c = theme::parse_hex(hex).unwrap_or(Color32::BLACK);
+    let mut rgb = [c.r(), c.g(), c.b()];
+    let changed = ui.color_edit_button_srgb(&mut rgb).changed();
+    if changed {
+        *hex = theme::hex_of(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    }
+    changed
+}
+
+/// Bytes to every pane in `sinks` (one pane, or all of a broadcasting tab).
+fn write_all(sinks: &[&Pane], bytes: &[u8]) {
+    for p in sinks {
+        p.write(bytes);
+    }
+}
+
 /// Send pasted text to the shell. With bracketed paste on, the shell gets it between the markers.
 fn write_paste(pane: &Pane, text: &str) {
     let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
@@ -2361,7 +2591,58 @@ fn write_paste(pane: &Pane, text: &str) {
     }
 }
 
-fn url_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) -> Option<String> {
+/// The display offset that puts the previous (`up`) or next prompt at the top of the view. `marks`
+/// are absolute lines (see `PROMPT_MARK`), `history` the scrollback length, `offset` the current
+/// display offset. Going down past the last prompt gives the bottom; going up past the first gives `None`.
+fn prompt_offset(up: bool, marks: &[usize], history: i64, offset: i64) -> Option<i64> {
+    let top = history - offset; // absolute line at the top of the view
+    let clamp = |m: usize| (history - m as i64).clamp(0, history);
+    if up {
+        marks.iter().rev().find(|&&m| (m as i64) < top).map(|&m| clamp(m))
+    } else {
+        Some(marks.iter().find(|&&m| (m as i64) > top).map_or(0, |&m| clamp(m)))
+    }
+}
+
+/// What a link does when clicked.
+enum LinkAction {
+    Url(String),
+    /// An existing file, with the line after `:` when there is one.
+    File { path: PathBuf, line: Option<u32> },
+}
+
+/// A link under a grid point: its line and the columns `start..end` it covers.
+struct Link {
+    line: Line,
+    start: usize,
+    end: usize,
+    action: LinkAction,
+}
+
+/// The link at `point`: an OSC 8 link the program declared, else a web address or `path:line`
+/// typed in the text. Paths are resolved against `cwd` and must be existing files.
+fn link_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point, cwd: Option<&Path>) -> Option<Link> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let at = point.column.0.min(cols.saturating_sub(1));
+    if let Some(declared) = grid[Point::new(point.line, Column(at))].hyperlink() {
+        let uri = declared.uri().to_string();
+        let same = |c: usize| grid[Point::new(point.line, Column(c))].hyperlink().is_some_and(|h| h.uri() == uri);
+        let start = (0..at).rev().take_while(|&c| same(c)).last().unwrap_or(at);
+        let end = (at + 1..cols).take_while(|&c| same(c)).last().map_or(at + 1, |c| c + 1);
+        return Some(Link { line: point.line, start, end, action: LinkAction::Url(uri) });
+    }
+    let (start, end, word) = word_span(term, point)?;
+    if word.starts_with("https://") || word.starts_with("http://") {
+        return Some(Link { line: point.line, start, end, action: LinkAction::Url(word) });
+    }
+    let (path, line) = file_link(&word, cwd)?;
+    Some(Link { line: point.line, start, end, action: LinkAction::File { path, line } })
+}
+
+/// The word under `point` (no spaces), its columns `start..end`, and the word without the
+/// punctuation that goes around links.
+fn word_span(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) -> Option<(usize, usize, String)> {
     let grid = term.grid();
     let cols = grid.columns();
     let row: Vec<char> = (0..cols).map(|c| grid[Point::new(point.line, Column(c))].c).collect();
@@ -2372,8 +2653,25 @@ fn url_at(term: &alacritty_terminal::Term<crate::pane::Listener>, point: Point) 
     let start = (0..at).rev().find(|&c| row[c].is_whitespace()).map_or(0, |c| c + 1);
     let end = (at..cols).find(|&c| row[c].is_whitespace()).unwrap_or(cols);
     let word: String = row[start..end].iter().collect();
-    let word = word.trim_end_matches(|c: char| ")]}>,.;:'\"".contains(c));
-    (word.starts_with("https://") || word.starts_with("http://")).then(|| word.to_string())
+    let trimmed = word.trim_start_matches(|c: char| "\"'`([{<".contains(c));
+    let lead = word.chars().count() - trimmed.chars().count();
+    let trimmed = trimmed.trim_end_matches(|c: char| "\"'`)]}>,;:.".contains(c));
+    let len = trimmed.chars().count();
+    (len > 0).then(|| (start + lead, start + lead + len, trimmed.to_string()))
+}
+
+/// `path` or `path:line[:col]` as an existing file. Only words that look like a path count.
+fn file_link(word: &str, cwd: Option<&Path>) -> Option<(PathBuf, Option<u32>)> {
+    let mut parts = word.splitn(2, ':');
+    let path_part = parts.next()?;
+    let line = parts.next().and_then(|rest| rest.split(':').next()).and_then(|n| n.parse::<u32>().ok());
+    if path_part.starts_with('-') || !(path_part.contains('.') || path_part.contains('/')) {
+        return None;
+    }
+    let path = Path::new(path_part);
+    let full = if path.is_absolute() { path.to_path_buf() } else { cwd?.join(path) };
+    let full = full.canonicalize().ok()?;
+    full.is_file().then_some((full, line))
 }
 
 /// A path as one shell word: plain, or in single quotes. `None` when the path cannot be quoted safely.
@@ -2439,6 +2737,27 @@ fn home_dir() -> PathBuf {
 }
 
 #[cfg(test)]
+mod prompt_tests {
+    use super::prompt_offset;
+
+    #[test]
+    fn prompts_are_reached_from_the_view() {
+        let marks = [10, 50, 90];
+        // At the bottom (view top = 100): up goes to the prompt at 90, which sits at the top.
+        assert_eq!(prompt_offset(true, &marks, 100, 0), Some(10));
+        // Scrolled up to the prompt at 10 (view top = 10): nothing above it.
+        assert_eq!(prompt_offset(true, &marks, 100, 90), None);
+        // From the view top 40, up lands on the prompt at 10; down lands on the prompt at 50.
+        assert_eq!(prompt_offset(true, &marks, 100, 60), Some(90));
+        assert_eq!(prompt_offset(false, &marks, 100, 60), Some(50));
+        // Down past the last prompt goes to the bottom; no prompts at all: down is the bottom too.
+        assert_eq!(prompt_offset(false, &marks, 100, 10), Some(0));
+        assert_eq!(prompt_offset(false, &[], 100, 40), Some(0));
+        assert_eq!(prompt_offset(true, &[], 100, 0), None);
+    }
+}
+
+#[cfg(test)]
 mod wheel_tests {
     use super::wheel_arrows;
 
@@ -2449,5 +2768,27 @@ mod wheel_tests {
         assert_eq!(wheel_arrows(1, true), b"\x1bOA");
         assert_eq!(wheel_arrows(-3, true), b"\x1bOB\x1bOB\x1bOB");
         assert!(wheel_arrows(0, false).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::file_link;
+
+    #[test]
+    fn file_links_resolve_only_to_existing_files() {
+        let dir = std::env::temp_dir().join(format!("flint-link-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let (found, line) = file_link("main.rs:42:7", Some(&dir)).unwrap();
+        assert_eq!(found, file.canonicalize().unwrap());
+        assert_eq!(line, Some(42));
+        assert_eq!(file_link("main.rs", Some(&dir)).unwrap().1, None);
+        assert!(file_link("missing.rs:3", Some(&dir)).is_none(), "not an existing file");
+        assert!(file_link("localhost:8080", Some(&dir)).is_none(), "no dot or slash: not a path");
+        assert!(file_link("-rf.rs", Some(&dir)).is_none(), "never an option");
+        assert!(file_link("main.rs:1", None).is_none(), "relative needs a folder");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

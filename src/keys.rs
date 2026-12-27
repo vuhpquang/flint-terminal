@@ -73,6 +73,25 @@ pub fn meta_letter(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
     Some(vec![0x1b, letter])
 }
 
+/// Keys when a program has asked for the kitty protocol's "disambiguate" mode. Escape is sent as
+/// CSI 27 u, and Enter, Tab and Backspace with a modifier as CSI code ; mods u, so Shift+Enter is
+/// not the same as Enter. Plain keys keep their usual bytes (`None`).
+pub fn kitty_bytes(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+    let code = match key {
+        Key::Escape => return Some(b"\x1b[27u".to_vec()),
+        Key::Enter => 13,
+        Key::Tab => 9,
+        Key::Backspace => 127,
+        _ => return None,
+    };
+    // xterm's modifier number: 1 + shift 1 + alt 2 + ctrl 4.
+    let m = 1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl);
+    if m == 1 {
+        return None;
+    }
+    Some(format!("\x1b[{code};{m}u").into_bytes())
+}
+
 /// Ctrl+letter and a few Ctrl+symbol combinations.
 fn control_byte(key: Key) -> Option<u8> {
     let name = format!("{key:?}");
@@ -130,6 +149,16 @@ mod tests {
         assert!(meta_letter(Key::B, Modifiers::NONE).is_none(), "no Option, no meta");
         assert!(meta_letter(Key::Enter, Modifiers::ALT).is_none());
         assert!(meta_letter(Key::B, Modifiers::ALT | Modifiers::COMMAND).is_none());
+    }
+
+    #[test]
+    fn kitty_protocol_disambiguates_modified_keys() {
+        assert_eq!(kitty_bytes(Key::Enter, Modifiers::SHIFT).unwrap(), b"\x1b[13;2u");
+        assert_eq!(kitty_bytes(Key::Tab, Modifiers::SHIFT).unwrap(), b"\x1b[9;2u");
+        assert_eq!(kitty_bytes(Key::Backspace, Modifiers::ALT).unwrap(), b"\x1b[127;3u");
+        assert_eq!(kitty_bytes(Key::Escape, Modifiers::NONE).unwrap(), b"\x1b[27u");
+        assert!(kitty_bytes(Key::Enter, Modifiers::NONE).is_none(), "plain Enter stays CR");
+        assert!(kitty_bytes(Key::A, Modifiers::SHIFT).is_none(), "text comes as text");
     }
 
     #[test]

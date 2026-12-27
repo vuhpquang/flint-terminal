@@ -60,6 +60,81 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
 }
 
+/// Play the bell sound, without waiting for it. Linux uses the desktop's sound theme when it is there.
+pub fn play_bell() {
+    #[cfg(target_os = "macos")]
+    let cmd: Option<(&str, &[&str])> = Some(("afplay", &["/System/Library/Sounds/Tink.aiff"]));
+    #[cfg(target_os = "linux")]
+    let cmd: Option<(&str, &[&str])> = Some(("canberra-gtk-play", &["-i", "bell"]));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let cmd: Option<(&str, &[&str])> = None;
+    if let Some((prog, args)) = cmd {
+        let (prog, args) = (prog.to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        // A thread waits for the player so no zombie process is left behind.
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(prog).args(args).status();
+        });
+    }
+}
+
+// Secure keyboard entry on macOS: while on, other apps cannot read the keys typed in Flint.
+// The system turns it off when Flint is not the frontmost app. Nothing elsewhere.
+#[cfg(target_os = "macos")]
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn EnableSecureEventInput() -> i32;
+    fn DisableSecureEventInput() -> i32;
+}
+
+/// Turn secure keyboard entry on or off (see above).
+pub fn set_secure_input(on: bool) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: both functions take no arguments and only change a process-wide input flag.
+    unsafe {
+        if on {
+            EnableSecureEventInput();
+        } else {
+            DisableSecureEventInput();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+}
+
+/// Open a file from a `file:line` link. `template` is the user's editor command (`{file}` and
+/// `{line}` replaced, no shell); empty means the default text editor. The file path is checked
+/// by the caller to be an existing file.
+pub fn open_in_editor(path: &Path, line: Option<u32>, template: &str) {
+    let file = path.to_string_lossy().to_string();
+    if template.trim().is_empty() {
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg("-t").arg(path).spawn();
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        return;
+    }
+    let line = line.unwrap_or(1).to_string();
+    let mut words: Vec<String> = template.split_whitespace().map(|w| w.replace("{file}", &file).replace("{line}", &line)).collect();
+    if !template.contains("{file}") {
+        words.push(file);
+    }
+    if let Some((prog, args)) = words.split_first() {
+        let _ = std::process::Command::new(prog).args(args).spawn();
+    }
+}
+
+/// Show a file in Finder (macOS), or its folder elsewhere.
+pub fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = path;
+}
+
 /// Working directory of a process.
 pub fn cwd_of(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]

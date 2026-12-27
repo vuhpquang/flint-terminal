@@ -4,6 +4,8 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 
+use crate::settings::TermColorSettings;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -47,6 +49,9 @@ pub struct Palette {
     pub attention: Color32,
     pub selection: Color32,
     pub ansi: [Color32; 16],
+    /// Custom terminal colours (see `with_custom`); `None` uses `text` and `bg`.
+    pub custom_fg: Option<Color32>,
+    pub custom_bg: Option<Color32>,
 }
 
 impl Palette {
@@ -54,6 +59,8 @@ impl Palette {
         if dark {
             Palette {
                 dark,
+                custom_fg: None,
+                custom_bg: None,
                 bg: rgb(0x0C0C0E),
                 pane_active: rgb(0x16161A),
                 pane_inactive: rgb(0x0C0C0E),
@@ -78,6 +85,8 @@ impl Palette {
         } else {
             Palette {
                 dark,
+                custom_fg: None,
+                custom_bg: None,
                 bg: rgb(0xF2F2F4),
                 pane_active: rgb(0xFFFFFF),
                 pane_inactive: rgb(0xF2F2F4),
@@ -104,10 +113,30 @@ impl Palette {
 
     /// Terminal default foreground / background.
     pub fn term_fg(&self) -> Color32 {
-        self.text
+        self.custom_fg.unwrap_or(self.text)
     }
     pub fn term_bg(&self) -> Color32 {
-        self.bg
+        self.custom_bg.unwrap_or(self.bg)
+    }
+
+    /// The palette with the user's terminal colours on top. The window chrome keeps its colours;
+    /// the panes, the text and the 16 ANSI colours take the custom ones.
+    pub fn with_custom(mut self, colors: Option<&TermColorSettings>) -> Self {
+        let Some(c) = colors else { return self };
+        if let Some(fg) = parse_hex(&c.fg) {
+            self.custom_fg = Some(fg);
+        }
+        if let Some(bg) = parse_hex(&c.bg) {
+            self.custom_bg = Some(bg);
+            self.pane_active = bg;
+            self.pane_inactive = bg;
+        }
+        for (slot, hex) in self.ansi.iter_mut().zip(c.ansi.iter()) {
+            if let Some(col) = parse_hex(hex) {
+                *slot = col;
+            }
+        }
+        self
     }
 
     /// Resolve an alacritty colour to a concrete colour in this theme.
@@ -139,6 +168,21 @@ impl Palette {
         let g = (8 + (i - 232) * 10) as u8;
         Color32::from_rgb(g, g, g)
     }
+}
+
+/// `#rrggbb` (the `#` optional) to a colour.
+pub fn parse_hex(s: &str) -> Option<Color32> {
+    let digits = s.trim().trim_start_matches('#');
+    if digits.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(digits, 16).ok()?;
+    Some(rgb(v))
+}
+
+/// A colour as `#rrggbb`.
+pub fn hex_of(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
 fn rgb(hex: u32) -> Color32 {

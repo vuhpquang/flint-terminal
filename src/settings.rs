@@ -52,6 +52,23 @@ pub struct Settings {
     pub middle_click_paste: bool,
     /// The cursor blinks when idle. Off: it stays solid.
     pub cursor_blink: bool,
+    /// Play a short sound when a program rings the bell (at most once a second).
+    pub bell_sound: bool,
+    /// Command that opens a file from a `file:line` link. `{file}` and `{line}` are replaced;
+    /// empty uses the default text editor. Run without a shell.
+    pub editor: String,
+    /// Secure keyboard entry (macOS): other apps cannot read the keys typed in Flint.
+    pub secure_input: bool,
+    /// Custom terminal colours; `None` keeps the theme's own.
+    pub term_colors: Option<TermColorSettings>,
+}
+
+/// Terminal colours as `#rrggbb` text: the foreground, the background and the 16 ANSI colours.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TermColorSettings {
+    pub fg: String,
+    pub bg: String,
+    pub ansi: Vec<String>,
 }
 
 impl Default for Settings {
@@ -75,6 +92,10 @@ impl Default for Settings {
             option_as_meta: false,
             middle_click_paste: false,
             cursor_blink: true,
+            bell_sound: true,
+            editor: String::new(),
+            secure_input: false,
+            term_colors: None,
         }
     }
 }

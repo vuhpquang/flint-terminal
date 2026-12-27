@@ -9,6 +9,14 @@
 - ⌘N opens a new window (a second Flint process with one tab; it does not change the saved tabs).
 - Links a program declares (OSC 8) open with ⌘-click.
 - Settings → Terminal: Option as Meta (Alt+b / Alt+f in shells), middle click to paste, and cursor blink on or off.
+- ⌘↑ / ⌘↓ jump to the previous / next command prompt. This needs one line in your shell (Settings → Terminal shows it, with a copy button).
+- A bell rings a short sound (Settings → Terminal; at most once a second).
+- Kitty keyboard protocol: programs that ask for it (Claude Code may) get Shift+Enter, Shift+Tab and Alt+Backspace unambiguously.
+- Links are underlined under the pointer with a hand cursor. `file.rs:42` in the text opens in your editor with ⌘-click (set the command in Settings → Terminal).
+- ⌘⇧I sends what you type to every pane of the tab (also in the tab menu).
+- ⌘⇧S saves the scrollback of the focused pane to a text file in Downloads.
+- Custom terminal colours (Settings → Appearance): text, background and the 16 ANSI colours.
+- Secure keyboard entry (macOS, Settings → Terminal): other apps cannot read what you type in Flint.
 - Split panes: drag the divider between two panes to resize them. The sizes are kept across restarts.
 
 ## 0.2.0

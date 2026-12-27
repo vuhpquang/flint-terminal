@@ -61,6 +61,10 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - Shell working directories are read with `lsof` on macOS (`/proc/<pid>/cwd` on Linux) every 1.5 s.
   Fine for a few tabs; replace with libproc if it shows up in a profile.
 - `Pane::drop` sends `Msg::Shutdown`, which closes the PTY and sends SIGHUP to the shell.
+- Prompt jumps: the shell's prompt hook sets the title `flint:prompt` before each prompt (`PROMPT_MARK`, the
+  snippet is in Settings → Terminal). Flint records the cursor line and never shows that title. Marks are absolute
+  lines (scrollback + row); once the scrollback is full, a jump can land a line or two off.
+- The kitty protocol is on (`kitty_keyboard`): `keys::kitty_bytes` answers only while a program has asked for it.
 - Don't kill processes by pattern (`pkill -f`, `killall`): stop the PID you started.
 
 ## Releasing
