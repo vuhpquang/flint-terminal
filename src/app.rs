@@ -2710,6 +2710,14 @@ fn install_fonts(ctx: &egui::Context, family: &str, db: Option<&fontdb::Database
         mono.push("user-font".into());
     }
     mono.push(bundled.into());
+    // Glyphs the bundled font lacks (U+2387 ⎇, the branch sign Claude Code prints) come from a system
+    // font when it is there; without one they show as boxes. The file is Apple's, read, not shipped.
+    let symbols = "symbols-fallback";
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        fonts_def.font_data.insert(symbols.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        mono.push(symbols.into());
+        fonts_def.families.entry(egui::FontFamily::Proportional).or_default().push(symbols.into());
+    }
     fonts_def.families.entry(egui::FontFamily::Monospace).or_default().splice(0..0, mono);
     fonts_def.families.entry(egui::FontFamily::Proportional).or_default().push(bundled.into());
     ctx.set_fonts(fonts_def);
