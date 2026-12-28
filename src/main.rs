@@ -6,6 +6,8 @@
 mod app;
 mod fonts;
 mod keys;
+mod kitty;
+mod kitty_diacritics;
 mod layout;
 mod pane;
 mod profile;

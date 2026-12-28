@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::TermDamage;
@@ -137,6 +138,9 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
 
     // The cursor is drawn every frame: it moves without damaging the row it leaves.
     let cursor = term.renderable_content().cursor;
+    // Absolute line of screen row 0, the same convention as `Pane::prompts`.
+    let top = term.grid().history_size() - offset;
+    crate::kitty::draw_placeholders(painter, &term, &pane.images, cols, rows, offset, origin, cell);
     drop(term);
 
     for row in &cache.rows {
@@ -150,6 +154,8 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
             painter.add(egui::Shape::convex_polygon(pts.iter().map(|p| *p + origin.to_vec2()).collect(), *color, Stroke::NONE));
         }
     }
+    // Pictures sent with the kitty graphics protocol cover the text under them.
+    crate::kitty::draw(painter, &pane.images, top, rows, origin, cell);
 
     if show_cursor && cursor.shape != CursorShape::Hidden {
         let row = cursor.point.line.0 + offset as i32;
@@ -259,7 +265,8 @@ fn build_row(
             out.shapes.push((pts, fg));
             continue;
         }
-        if c.c == ' ' || c.c == '\0' {
+        // A Unicode placeholder picture's cell is drawn as a picture, not as a glyph (see `kitty`).
+        if c.c == ' ' || c.c == '\0' || c.c == crate::kitty::PLACEHOLDER {
             flush(&mut run, &mut out);
             continue;
         }

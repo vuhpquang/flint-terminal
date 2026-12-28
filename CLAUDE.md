@@ -30,6 +30,7 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - `src/pane.rs` — one terminal: shell on a PTY, events forwarded to the UI thread.
 - `src/layout.rs` — split tree of a tab (pure, unit-tested).
 - `src/render.rs` — paints the cell grid; text in runs of same-style cells.
+- `src/kitty.rs` — pictures (kitty graphics protocol): `Filter` takes APC sequences out of the PTY stream, `Store` holds images and placements, `draw` paints them.
 - `src/keys.rs` — egui key → terminal bytes (pure, unit-tested).
 - `src/theme.rs` — the two palettes (light, dark) and the ANSI colours.
 - `src/settings.rs` — JSON settings in the config folder (`~/Library/Application Support/Flint`).

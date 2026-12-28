@@ -828,6 +828,15 @@ impl FlintApp {
                 ids.contains(&id)
             });
             match event {
+                // A picture the PTY filter received (kitty graphics): place it at the cursor now.
+                TermEvent::Title(t) if t.starts_with(crate::kitty::MARK) => {
+                    let seq = t[crate::kitty::MARK.len()..].parse::<u64>().ok();
+                    if let (Some(seq), Some(p)) = (seq, self.panes.get(&id)) {
+                        let font = FontId::monospace(self.settings.font_size);
+                        let cell = render::cell_size(ctx, &font);
+                        crate::kitty::place_at_cursor(p, seq, cell, ctx.pixels_per_point());
+                    }
+                }
                 // The shell's prompt hook sets this title before each prompt: remember the line, keep the title.
                 TermEvent::Title(t) if t == PROMPT_MARK => {
                     let mut done_visible: Option<bool> = None;

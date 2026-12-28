@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::Sender;
+
+use crate::kitty;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::tty::Shell;
@@ -76,6 +78,8 @@ impl Dimensions for Dims {
 pub struct Pane {
     pub id: PaneId,
     pub term: Arc<FairMutex<Term<Listener>>>,
+    /// Pictures and their placements, shared with the PTY reader (see `kitty`).
+    pub images: Arc<Mutex<crate::kitty::Store>>,
     notifier: Notifier,
     /// Shell process id, used to read its working directory.
     pub pid: u32,
@@ -141,6 +145,11 @@ impl Pane {
             env: HashMap::from([
                 ("TERM".to_string(), "xterm-256color".to_string()),
                 ("COLORTERM".to_string(), "truecolor".to_string()),
+                // Claude Code shows pictures only in terminals it knows (Ghostty and WezTerm are on its
+                // list, Flint is not). Flint speaks the kitty graphics protocol, so it declares itself
+                // as Ghostty, the same as Wisp does (Ghostty's termio sets TERM_PROGRAM=ghostty).
+                ("TERM_PROGRAM".to_string(), "ghostty".to_string()),
+                ("TERM_PROGRAM_VERSION".to_string(), env!("CARGO_PKG_VERSION").to_string()),
             ]),
             ..Default::default()
         };
@@ -154,12 +163,19 @@ impl Pane {
         #[cfg(not(unix))]
         let master_fd = -1;
         let term = Arc::new(FairMutex::new(term));
-        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let images = Arc::new(Mutex::new(kitty::Store::default()));
+        // Unix reads go through `kitty::Filter`, which takes picture sequences out of the stream.
+        #[cfg(unix)]
+        let io = kitty::GraphicsPty::new(pty, master_fd, images.clone())?;
+        #[cfg(not(unix))]
+        let io = pty;
+        let event_loop = EventLoop::new(term.clone(), listener, io, true, false)?;
         let notifier = Notifier(event_loop.channel());
         let _ = event_loop.spawn();
         Ok(Pane {
             id,
             term,
+            images,
             notifier,
             pid,
             cols,
