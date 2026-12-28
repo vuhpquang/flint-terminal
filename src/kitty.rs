@@ -332,6 +332,13 @@ pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 pub fn decode(ctrl: &Control, data: &[u8]) -> Result<ColorImage, &'static str> {
     match ctrl.format {
         100 => {
+            // The size as RGBA, from the header: a grey picture takes four times its own size once converted.
+            let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png)
+                .into_dimensions()
+                .map_err(|_| "EBADPNG")?;
+            if u64::from(w) * u64::from(h) * 4 > MAX_DECODED_BYTES {
+                return Err("EFBIG");
+            }
             let mut limits = image::Limits::default();
             limits.max_image_width = Some(MAX_SIDE_PX);
             limits.max_image_height = Some(MAX_SIDE_PX);
@@ -857,6 +864,14 @@ mod tests {
         let c = Control::parse("f=100");
         assert_eq!(decode(&c, &png(3, 2)).unwrap().size, [3, 2]);
         assert!(decode(&c, &png(MAX_SIDE_PX + 1, 1)).is_err());
+    }
+
+    #[test]
+    fn a_grey_png_is_measured_as_rgba() {
+        // 67 MB of grey pixels, but 269 MB as RGBA: over the limit.
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(8200, 8200).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        assert_eq!(decode(&Control::parse("f=100"), &out.into_inner()).err(), Some("EFBIG"));
     }
 
     #[test]
