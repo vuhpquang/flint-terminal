@@ -32,6 +32,11 @@ const MAX_IMAGES: usize = 32;
 const MAX_PLACEMENTS: usize = 128;
 /// Largest APC payload (base64 of one picture) accepted.
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+/// Decoded pictures kept per pane, in bytes (4 per pixel); the oldest goes first. kitty's own limit.
+const MAX_STORE_BYTES: usize = 320 * 1024 * 1024;
+/// Largest PNG decoded: a small file can unpack to gigabytes.
+const MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SIDE_PX: u32 = 16_384;
 /// Largest side of a picture in cells, whatever the program asks for.
 const MAX_CELLS: usize = 1000;
 
@@ -73,7 +78,8 @@ impl Store {
             self.order.push_back(id);
         }
         self.textures.remove(&id);
-        while self.order.len() > MAX_IMAGES {
+        // The newest picture always stays: one picture is never larger than the limit.
+        while self.order.len() > MAX_IMAGES || (self.order.len() > 1 && self.bytes() > MAX_STORE_BYTES) {
             if let Some(old) = self.order.pop_front() {
                 self.images.remove(&old);
                 self.textures.remove(&old);
@@ -81,6 +87,10 @@ impl Store {
                 self.virtuals.retain(|(image, _), _| *image != old);
             }
         }
+    }
+
+    fn bytes(&self) -> usize {
+        self.images.values().map(|img| img.pixels.len() * 4).sum()
     }
 
     /// Ask the UI to show image `image` at the cursor. Returns the marker title to send.
@@ -322,7 +332,13 @@ pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 pub fn decode(ctrl: &Control, data: &[u8]) -> Result<ColorImage, &'static str> {
     match ctrl.format {
         100 => {
-            let img = image::load_from_memory_with_format(data, image::ImageFormat::Png).map_err(|_| "EBADPNG")?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_SIDE_PX);
+            limits.max_image_height = Some(MAX_SIDE_PX);
+            limits.max_alloc = Some(MAX_DECODED_BYTES);
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png);
+            reader.limits(limits);
+            let img = reader.decode().map_err(|_| "EBADPNG")?;
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
@@ -609,13 +625,17 @@ impl Filter {
 
 /// The one error a program sees when a file cannot be used, so the reply does not reveal whether a
 /// file exists, what it is, or how big it is.
+#[cfg(unix)]
 const FILE_DENIED: &str = "EINVAL:file not allowed";
 
 /// Reads a picture a program wrote to a temporary file (`t=t`, or `t=f` in a temporary folder).
 /// Terminal output is untrusted, so only files inside the temporary folders are read, only regular
 /// files (no symlinks), and `t=t` removes the file only when its name is `tty-graphics-protocol`.
 /// `payload` is the base64 of the path.
+#[cfg(unix)]
 fn read_file(payload: &[u8], remove: bool) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let path = String::from_utf8(base64_decode(payload).ok_or(FILE_DENIED)?).map_err(|_| FILE_DENIED)?;
     let real = std::fs::canonicalize(&path).map_err(|_| FILE_DENIED)?;
     let allowed_dirs = [std::env::temp_dir(), std::path::PathBuf::from("/tmp"), std::path::PathBuf::from("/dev/shm")];
@@ -627,11 +647,19 @@ fn read_file(payload: &[u8], remove: bool) -> Result<Vec<u8>, &'static str> {
     if !inside || (remove && !named) {
         return Err(FILE_DENIED);
     }
-    let meta = std::fs::symlink_metadata(&real).map_err(|_| FILE_DENIED)?;
+    // Opened once, then checked and read through the same descriptor, so the file cannot be swapped for a
+    // link or a pipe in between, or grow past the limit while it is read.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&real)
+        .map_err(|_| FILE_DENIED)?;
+    let meta = file.metadata().map_err(|_| FILE_DENIED)?;
     if !meta.is_file() || meta.len() > MAX_PAYLOAD as u64 {
         return Err(FILE_DENIED);
     }
-    let data = std::fs::read(&real).map_err(|_| FILE_DENIED)?;
+    let mut data = Vec::new();
+    file.take(MAX_PAYLOAD as u64).read_to_end(&mut data).map_err(|_| FILE_DENIED)?;
     if remove {
         let _ = std::fs::remove_file(&real);
     }
@@ -817,6 +845,53 @@ mod tests {
         // 2^31 x 2^31 x 4 wraps to 0, the length of an empty payload.
         let c = Control::parse("f=32,s=2147483648,v=2147483648");
         assert!(decode(&c, &[]).is_err());
+    }
+
+    #[test]
+    fn a_png_with_a_huge_side_is_refused() {
+        let png = |w: u32, h: u32| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let c = Control::parse("f=100");
+        assert_eq!(decode(&c, &png(3, 2)).unwrap().size, [3, 2]);
+        assert!(decode(&c, &png(MAX_SIDE_PX + 1, 1)).is_err());
+    }
+
+    #[test]
+    fn old_pictures_go_when_the_store_is_too_big() {
+        let mut store = Store::default();
+        // Three pictures of 144 MB each: only two fit in 320 MB.
+        for id in 1..=3 {
+            store.put(id, blank([6000, 6000]));
+        }
+        assert_eq!(store.order, [2, 3]);
+        assert!(store.bytes() <= MAX_STORE_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_real_files_in_temporary_folders_are_read() {
+        let dir = std::env::temp_dir().join(format!("flint-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let encode = |p: &std::path::Path| base64_encode(p.to_str().unwrap().as_bytes()).into_bytes();
+        let file = dir.join("tty-graphics-protocol-1");
+        std::fs::write(&file, b"picture").unwrap();
+        assert_eq!(read_file(&encode(&file), false).unwrap(), b"picture");
+        // A link out of the temporary folder is refused; so is a folder.
+        let link = dir.join("tty-graphics-protocol-2");
+        std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
+        assert!(read_file(&encode(&link), true).is_err());
+        assert!(read_file(&encode(&dir), false).is_err());
+        // `t=t` removes the file, but only one named for this protocol.
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, b"keep").unwrap();
+        assert!(read_file(&encode(&other), true).is_err());
+        assert!(other.exists());
+        read_file(&encode(&file), true).unwrap();
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

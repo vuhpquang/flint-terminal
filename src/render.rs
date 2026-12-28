@@ -140,7 +140,10 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
     let cursor = term.renderable_content().cursor;
     // Absolute line of screen row 0, the same convention as `Pane::prompts`.
     let top = term.grid().history_size() - offset;
-    crate::kitty::draw_placeholders(painter, &term, &pane.images, cols, rows, offset, origin, cell);
+    // A picture may be larger than the pane: it must not cover the pane next to it.
+    let pane_rect = egui::Rect::from_min_size(origin, Vec2::new(cols as f32 * cell.x, rows as f32 * cell.y));
+    let pictures = painter.with_clip_rect(painter.clip_rect().intersect(pane_rect));
+    crate::kitty::draw_placeholders(&pictures, &term, &pane.images, cols, rows, offset, origin, cell);
     drop(term);
 
     for row in &cache.rows {
@@ -155,7 +158,7 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
         }
     }
     // Pictures sent with the kitty graphics protocol cover the text under them.
-    crate::kitty::draw(painter, &pane.images, top, rows, origin, cell);
+    crate::kitty::draw(&pictures, &pane.images, top, rows, origin, cell);
 
     if show_cursor && cursor.shape != CursorShape::Hidden {
         let row = cursor.point.line.0 + offset as i32;
