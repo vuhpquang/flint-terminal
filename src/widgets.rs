@@ -137,6 +137,75 @@ pub fn button(ui: &mut Ui, pal: &Palette, label: &str, enabled: bool) -> Respons
     resp
 }
 
+/// The primary button of a dialog (Enter): accent fill, light text. Secondary buttons use `button`.
+pub fn primary_button(ui: &mut Ui, pal: &Palette, label: &str, enabled: bool) -> Response {
+    let font = FontId::proportional(12.5);
+    let width = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x + 28.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), sense);
+    let (fill, text) = if !enabled {
+        (pal.track, pal.muted)
+    } else if resp.hovered() {
+        (pal.accent.gamma_multiply(0.85), Color32::WHITE)
+    } else {
+        (pal.accent, Color32::WHITE)
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, text);
+    resp
+}
+
+/// The dim layer behind a dialog. Returns true when it is clicked (the dialog cancels).
+pub fn dialog_backdrop(ctx: &egui::Context, id: &str) -> bool {
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(Pos2::ZERO)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+            clicked = resp.clicked();
+        });
+    clicked
+}
+
+/// The card of a dialog, centred: a title, then whatever `contents` adds. Every dialog uses it.
+pub fn dialog(ctx: &egui::Context, pal: &Palette, id: &str, width: f32, title: &str, contents: impl FnOnce(&mut Ui)) {
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(14.0)
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.label(RichText::new(title).size(17.0).color(pal.text).strong());
+                    ui.add_space(6.0);
+                    contents(ui);
+                });
+        });
+}
+
+/// A dialog's body text.
+pub fn dialog_text(ui: &mut Ui, pal: &Palette, text: &str) {
+    ui.label(RichText::new(text).size(12.5).color(pal.muted));
+}
+
+/// A dialog's button row: the secondary button on the left, the primary (Enter) on the right.
+/// Returns (secondary clicked, primary clicked).
+pub fn dialog_actions(ui: &mut Ui, pal: &Palette, secondary: &str, primary: &str, primary_enabled: bool) -> (bool, bool) {
+    let mut out = (false, false);
+    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        out.1 = primary_button(ui, pal, primary, primary_enabled).clicked();
+        ui.add_space(8.0);
+        out.0 = button(ui, pal, secondary, true).clicked();
+    });
+    out
+}
+
 /// One item of a menu: a full-width row, highlighted on hover.
 pub fn menu_item(ui: &mut Ui, pal: &Palette, label: &str, danger: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());

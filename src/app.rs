@@ -704,44 +704,16 @@ impl FlintApp {
             CloseRequest::Pane(_) => ("Đóng pane này?", "pane"),
             CloseRequest::Tab(_) => ("Đóng tab này?", "tab"),
         };
-        let mut confirm = false;
-        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::Area::new(Id::new("close-backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(Pos2::ZERO)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
-                if resp.clicked() {
-                    cancel = true;
-                }
-            });
-        egui::Area::new(Id::new("close-dialog"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(pal.card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(14.0)
-                    .inner_margin(egui::Margin::same(20))
-                    .show(ui, |ui| {
-                        ui.set_width(340.0);
-                        ui.label(RichText::new(title).size(17.0).color(pal.text).strong());
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(format!("Đang chạy {programs}. Đóng {what} sẽ dừng chương trình này.")).size(12.5).color(pal.muted));
-                        ui.add_space(16.0);
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::button(ui, &pal, "Đóng", true).clicked() {
-                                confirm = true;
-                            }
-                            ui.add_space(8.0);
-                            if widgets::button(ui, &pal, "Hủy", true).clicked() {
-                                cancel = true;
-                            }
-                        });
-                    });
-            });
+        // Enter is the primary button (Đóng), Esc and a click outside cancel.
+        let mut confirm = ctx.input(|i| i.key_pressed(Key::Enter));
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "close-backdrop");
+        widgets::dialog(ctx, &pal, "close-dialog", 340.0, title, |ui| {
+            widgets::dialog_text(ui, &pal, &format!("Đang chạy {programs}. Đóng {what} sẽ dừng chương trình này."));
+            ui.add_space(16.0);
+            let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Hủy", "Đóng", true);
+            cancel |= secondary;
+            confirm |= primary;
+        });
         if confirm {
             self.close_confirm = None;
             match request {
@@ -1296,6 +1268,8 @@ impl FlintApp {
         }
         // With Option as Meta, Option+letter arrives as a key press (ESC + letter) and also as the
         // composed character in a text event; the text event is dropped in that frame.
+        // While a confirmation is open, keys belong to it (Enter confirms, Esc cancels), not to the shell.
+        let events = if self.confirm_open() { Vec::new() } else { events };
         let option_meta = self.settings.option_as_meta;
         let meta_frame = option_meta
             && events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if meta_letter(*key, *modifiers).is_some()));
@@ -2276,50 +2250,33 @@ impl FlintApp {
         }
     }
 
+    /// A popup is on screen (a confirmation, the update offer, a menu, Settings): keys belong to it,
+    /// not to the shell behind it.
+    fn confirm_open(&self) -> bool {
+        self.quit_prompt
+            || self.close_confirm.is_some()
+            || self.offer.is_some()
+            || self.pane_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.settings_open
+    }
+
     /// The confirmation before the last tab closes, which closes Flint.
     fn quit_dialog_ui(&mut self, ctx: &egui::Context) {
         if !self.quit_prompt {
             return;
         }
         let pal = self.pal;
-        let mut confirm = false;
-        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::Area::new(Id::new("quit-backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(Pos2::ZERO)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
-                if resp.clicked() {
-                    cancel = true;
-                }
-            });
-        egui::Area::new(Id::new("quit-dialog"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(pal.card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(14.0)
-                    .inner_margin(egui::Margin::same(20))
-                    .show(ui, |ui| {
-                        ui.set_width(340.0);
-                        ui.label(RichText::new("Đóng Flint?").size(17.0).color(pal.text).strong());
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Đây là tab cuối cùng. Flint sẽ đóng, và lần mở sau sẽ khôi phục các tab này.").size(12.5).color(pal.muted));
-                        ui.add_space(16.0);
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::button(ui, &pal, "Đóng Flint", true).clicked() {
-                                confirm = true;
-                            }
-                            ui.add_space(8.0);
-                            if widgets::button(ui, &pal, "Hủy", true).clicked() {
-                                cancel = true;
-                            }
-                        });
-                    });
-            });
+        // Enter is the primary button (Đóng Flint), Esc and a click outside cancel.
+        let mut confirm = ctx.input(|i| i.key_pressed(Key::Enter));
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "quit-backdrop");
+        widgets::dialog(ctx, &pal, "quit-dialog", 340.0, "Đóng Flint?", |ui| {
+            widgets::dialog_text(ui, &pal, "Đây là tab cuối cùng. Flint sẽ đóng, và lần mở sau sẽ khôi phục các tab này.");
+            ui.add_space(16.0);
+            let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Hủy", "Đóng Flint", true);
+            cancel |= secondary;
+            confirm |= primary;
+        });
         if confirm {
             self.quit_prompt = false;
             self.quit_confirmed = true;
@@ -2489,63 +2446,68 @@ impl FlintApp {
     fn update_offer_ui(&mut self, ctx: &egui::Context) {
         let Some(rel) = self.offer.clone() else { return };
         let pal = self.pal;
-        let mut action = None;
-        egui::Window::new(format!("Flint {} is available", rel.version))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(format!("You have {}. Install the new version now?", env!("CARGO_PKG_VERSION")));
-                if !rel.notes.trim().is_empty() {
-                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                        ui.label(RichText::new(rel.notes.trim()).color(pal.muted).size(12.0));
-                    });
-                }
-                if let Some(err) = &self.update_error {
-                    ui.label(RichText::new(err).color(pal.attention).size(12.0));
-                }
+        let installing = self.installing;
+        let error = self.update_error.clone();
+        let can_install = updater::CAN_INSTALL;
+        // Enter installs (or opens the release page); Esc and a click outside remind tomorrow.
+        let mut install = !installing && ctx.input(|i| i.key_pressed(Key::Enter));
+        let mut remind = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "update-backdrop");
+        let mut skip_version = false;
+        let mut skip_all = false;
+        let title = format!("Flint {} đã có bản mới", rel.version);
+        widgets::dialog(ctx, &pal, "update-dialog", 380.0, &title, |ui| {
+            widgets::dialog_text(ui, &pal, &format!("Bạn đang dùng {}. Cài bản mới ngay bây giờ?", env!("CARGO_PKG_VERSION")));
+            if !rel.notes.trim().is_empty() {
                 ui.add_space(8.0);
-                ui.add_enabled_ui(!self.installing, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if !updater::CAN_INSTALL {
-                            if ui.add(egui::Button::new("Open Release Page")).clicked() {
-                                crate::util::open_url(&updater::release_page(&rel.version));
-                            }
-                        } else if ui.add(egui::Button::new(if self.installing { "Installing…" } else { "Install Update" })).clicked() {
-                            action = Some("install");
-                        }
-                        if ui.button("Remind Me Tomorrow").clicked() {
-                            action = Some("snooze");
-                        }
-                        if ui.button("Skip This Version").clicked() {
-                            action = Some("skip_version");
-                        }
-                        if ui.button("Skip All Updates").clicked() {
-                            action = Some("skip_all");
-                        }
-                    });
+                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    ui.label(RichText::new(rel.notes.trim()).color(pal.muted).size(12.0));
                 });
-                ui.label(RichText::new("Skip All stops automatic checks. Check for Updates still works.").color(pal.muted).size(11.0));
+            }
+            if let Some(err) = &error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).color(pal.attention).size(12.0));
+            }
+            ui.add_space(16.0);
+            let primary = if !can_install {
+                "Mở trang phát hành"
+            } else if installing {
+                "Đang cài đặt…"
+            } else {
+                "Cài đặt"
+            };
+            let (secondary, clicked) = widgets::dialog_actions(ui, &pal, "Nhắc lại ngày mai", primary, !installing);
+            remind |= secondary;
+            if clicked {
+                if can_install {
+                    install = true;
+                } else {
+                    crate::util::open_url(&updater::release_page(&rel.version));
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let link = |text: &str| egui::Button::new(RichText::new(text).size(12.0).color(pal.muted)).frame(false);
+                skip_version = ui.add(link("Bỏ qua bản này")).clicked();
+                ui.add_space(12.0);
+                skip_all = ui.add(link("Tắt kiểm tra tự động")).clicked();
             });
-        match action {
-            Some("install") => self.install_offer(ctx),
-            Some("snooze") => {
-                self.settings.snoozed_until = now_secs() + 86_400;
-                self.offer = None;
-                self.settings.save();
-            }
-            Some("skip_version") => {
-                self.settings.skipped_version = Some(rel.version.clone());
-                self.offer = None;
-                self.settings.save();
-            }
-            Some("skip_all") => {
-                self.settings.check_updates = false;
-                self.offer = None;
-                self.settings.save();
-            }
-            _ => {}
+            ui.add_space(4.0);
+            ui.label(RichText::new("Tắt kiểm tra tự động không ảnh hưởng đến Kiểm tra cập nhật thủ công.").color(pal.muted).size(11.0));
+        });
+        if install {
+            self.install_offer(ctx);
+        } else if remind {
+            self.settings.snoozed_until = now_secs() + 86_400;
+            self.offer = None;
+            self.settings.save();
+        } else if skip_version {
+            self.settings.skipped_version = Some(rel.version.clone());
+            self.offer = None;
+            self.settings.save();
+        } else if skip_all {
+            self.settings.check_updates = false;
+            self.offer = None;
+            self.settings.save();
         }
     }
 }
