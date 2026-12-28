@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pictures: programs that use the kitty graphics protocol (Claude Code among them) show images in the pane, on macOS and Linux.
+- Every popup looks and behaves the same: Enter is the highlighted button, Esc or a click outside cancels, and no key reaches the shell behind it.
+- Symbols the terminal font lacks (such as ⎇) come from Apple Symbols on macOS instead of showing as boxes.
 - Shift+Enter and Option+Enter insert a new line in Claude Code (they send ESC + Enter, as other terminals do).
 - Double-click selects a word, triple-click selects a line.
 - ⌘⇧T reopens the last closed tab in its folder (the last 10 closed tabs).
