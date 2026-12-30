@@ -70,6 +70,7 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 
 ## Releasing
 `scripts/release.sh X.Y.Z notes.md`: bumps `Cargo.toml`, runs the tests, bundles, zips, commits
-`release: vX.Y.Z`, tags, pushes, and creates the GitHub release. Then bump the hub pointer
+`release: vX.Y.Z`, tags, pushes, creates the GitHub release, then deletes `dist/` and `target/` (not with
+`PUBLISH=0`). Then bump the hub pointer
 (`chore: bump flint-terminal submodule (Flint X.Y.Z)`). Then `./deploy.sh` in `projects/pulse` if the
 Pulse source was added for this release.

@@ -55,6 +55,8 @@ if [ "$PUBLISH" = 1 ]; then
   gh release create "v$VERSION" "$ZIP" --repo vuhpquang/flint-terminal \
     --title "Flint $VERSION" --notes-file "$NOTES" --latest
   echo "published v$VERSION"
+  # The release lives on GitHub now, so drop the local build and its cache (PUBLISH=0 keeps them for the later upload).
+  rm -rf dist target || true
 else
   echo "committed and tagged v$VERSION locally (PUBLISH=0): push and gh release later"
 fi
