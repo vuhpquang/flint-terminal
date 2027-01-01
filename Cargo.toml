@@ -1,6 +1,6 @@
 [package]
 name = "flint"
-version = "0.2.5"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 authors = ["Ha Phung Quang Vu"]
