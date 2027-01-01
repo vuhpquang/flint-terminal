@@ -17,10 +17,16 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 
 ## Commands
 - `cargo run` — run the debug build.
-- `cargo test` — unit tests (layout, keys, time, git branch, bundle id, English only).
+- `cargo test` — unit tests (layout, keys, time, git branch, updates, What's New, English only). On the Mac they also download,
+  verify and swap small app bundles of their own, signed ad hoc.
 - Pictures without a window over anyone's work: `FLINT_SNAPSHOT=out.png FLINT_CONFIG_DIR=<empty folder> FLINT_NO_TELEMETRY=1
   target/debug/flint` saves the window after 4 s and quits. Add `FLINT_SHOW_SETTINGS=1 FLINT_SETTINGS_PAGE=about`, `FLINT_SHOW_UPDATE=1`,
   `FLINT_SHOW_WHATS_NEW=1`, `FLINT_SHOW_QUIT=1`; light or dark is `{"theme":"dark"}` in that folder's `settings.json`.
+  `FLINT_SNAPSHOT_AFTER=secs` waits longer. Debug builds also type and click: `FLINT_TEST_TYPE="3:ls\r|5:\e"`,
+  `FLINT_TEST_CLICK="4:900,500"` (several with `|`). The What's New card: `{"last_version":"1.0.0"}` and no `whats-new` file.
+- An update for real, without a release: two debug builds in signed bundles with different versions, and a local server that
+  answers like GitHub's API (`FLINT_TEST_FEED=http://127.0.0.1:port`, debug builds only). Start the copy with `open -n -g --env …`
+  (snapshot variables too, so that nothing shows), never the installed one, and always with its own `FLINT_CONFIG_DIR`.
 - `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, signed with the stable
   `Flint Self-Signed` identity (create it once: `~/.config/flint-signing/`, see Gotchas).
 - Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
@@ -44,7 +50,9 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - `src/keys.rs` — egui key → terminal bytes (pure, unit-tested).
 - `src/theme.rs` — the two palettes (light, dark) and the ANSI colours.
 - `src/settings.rs` — JSON settings in the config folder (`~/Library/Application Support/Flint`).
-- `src/updater.rs` — GitHub Releases check, download, verify, swap.
+- `src/updater.rs` — GitHub Releases check; `download` verifies a release and leaves it in `update/` in the config folder,
+  `put_in_place` swaps it in while Flint quits.
+- `src/whats_new.rs` — whether What's New is due after an update (the `whats-new` file in the config folder).
 - `src/telemetry.rs` — Pulse events, queued, sent at most once a minute.
 - `src/util.rs` — time, a shell's working directory, git branch.
 
@@ -54,10 +62,15 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - Update prompts: a background check respects "Remind Me Tomorrow" (24 h), "Skip This Version" and
   "Turn Off Automatic Checks". A manual "Check for Updates" always shows
   the newest release, even a skipped one.
+- Installing (Mac only), by hand or by itself, never touches a running Flint: `on_exit` verifies the waiting version again and swaps
+  it in with one rename (`renamex_np`). By itself: only with "Install updates automatically" on, from a background check, and the last
+  window to quit does it. A version that can't be installed is remembered (`failed_version`) and offered the usual way.
+- What's New by itself is a corner card, not a dialog: it takes no key and is hidden while a dialog is open. It is shown once per version;
+  the first run records the version silently; without notes (offline, a build that is not out) the next start tries again.
 - Usage data: `Settings.share_usage` gates every event. Never put a path, a command, a file name or
   terminal output in an event. The source `flint-terminal` must exist in `projects/pulse/src/sources.ts`
   and be deployed before a release ships, or every event gets a 400.
-- The Mac goes first; Linux and Windows files may follow later (1.0.0 is Mac only, decided 2027-01-01). So a build offers only
+- The Mac goes first; Linux and Windows files may follow later (1.0.0 and 1.1.0 are Mac only). So a build offers only
   a release with its own platform's file, and the install scripts take the newest release that has one.
 - The release asset is `Flint-X.Y.Z.zip` holding `Flint.app`, on a `vX.Y.Z` tag marked Latest.
 
@@ -77,10 +90,15 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - Prompt jumps: the shell's prompt hook sets the title `flint:prompt` before each prompt (`PROMPT_MARK`, the
   snippet is in Settings → Terminal). Flint records the cursor line and never shows that title. Marks are absolute
   lines (scrollback + row); once the scrollback is full, a jump can land a line or two off.
+- egui moves its keyboard focus with Tab, also when the terminal got that key, and then the shell gets nothing any more.
+  `handle_text_input` stops that (`keep_focus_off_widgets`); a new floating control must not need the focus while the terminal has it.
+- Code that reads the mouse from `ctx.input` and not from a `Response` sees clicks on dialogs too: check `covered` in `central_ui`.
 - The kitty protocol is on (`kitty_keyboard`): `keys::kitty_bytes` answers only while a program has asked for it.
 - Don't kill processes by pattern (`pkill -f`, `killall`): stop the PID you started.
 
 ## Releasing
+Before the tag, build the other two from `main`: `gh workflow run linux.yml -f tag=main` and the same with `windows.yml`. A tag
+that doesn't build there needs a new version.
 `scripts/release.sh X.Y.Z notes.md`: bumps `Cargo.toml`, runs the tests, bundles, zips, commits
 `release: vX.Y.Z`, tags, pushes, creates the GitHub release, then deletes `dist/` and `target/` (not with
 `PUBLISH=0`). Then bump the hub pointer

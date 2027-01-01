@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0
+
+- What's New opens by itself once after an update, in a corner of the window. It takes no keys, so you can keep typing.
+- On the Mac, Settings → Updates has "Install updates automatically" (off by default). A new version is downloaded and checked while you work, and used the next time Flint starts. Flint never quits for it, and what runs in your tabs goes on.
+- Tab in the terminal no longer makes Flint ignore what you type after it.
+- A click or the scroll wheel over Settings, a menu or a dialog no longer reaches a program with mouse support behind it.
+- An update on the Mac replaces the app in one step: if it can't be finished, the version you have stays as it is.
+- Canceling Quit after Install Update keeps the update for the next start, and Esc there no longer closes Settings too.
+- Linux and Windows are at the same version as the Mac again.
+
 ## 1.1.0
 
 - Flint is in English everywhere: Settings, the update window, dialogs, menus and messages.

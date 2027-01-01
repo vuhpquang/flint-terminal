@@ -40,7 +40,12 @@ Flint checks GitHub Releases for a newer version, 10 seconds after launch and th
 When one is found, you can install it, be reminded tomorrow, skip that version, or turn automatic checks
 off. Check for Updates, in Settings and in the Mac's Flint menu, always looks.
 
-**Settings → About** has the version, what is new in it, and a button to report an issue.
+On the Mac, **Settings → Updates → Install updates automatically** (off by default) does it without asking: the new
+version is downloaded and checked while you work, and used the next time Flint starts. Flint never quits for it, and what
+runs in your tabs goes on. An update is only ever taken when it is signed like the copy you have.
+
+After an update, What's New opens once in a corner of the window. It takes no keys, so you can keep typing.
+**Settings → About** has it too, with the version and a button to report an issue.
 
 ## Privacy
 
@@ -55,13 +60,18 @@ Requires Rust (stable).
 ```sh
 cargo run              # debug build
 cargo test             # unit tests
-scripts/bundle.sh 1.0.0   # dist/Flint.app
+scripts/bundle.sh 1.2.0   # dist/Flint.app
 ```
 
 ## Platforms
 
-macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported, and a new version can reach them
-later than the Mac: 1.0.0 is out for macOS, 0.2.5 is the newest one for Linux and Windows.
+macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported; a new version can reach them a little
+later than the Mac. Their builds are tested by GitHub Actions and get less daily use than the Mac app.
+
+### Install on macOS
+
+Download `Flint-X.Y.Z.zip` from the [newest release](https://github.com/vuhpquang/flint-terminal/releases/latest), unpack it
+and move Flint to Applications. The app is not notarized, so open it the first time with a right-click → Open.
 
 ### Install on Linux
 
@@ -70,8 +80,8 @@ later than the Mac: 1.0.0 is out for macOS, 0.2.5 is the newest one for Linux an
 curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-linux.sh | sh
 
 # Ubuntu 22.04 and later: the .deb
-curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/download/v0.2.5/flint_0.2.5_amd64.deb
-sudo apt install ./flint_0.2.5_amd64.deb
+curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/download/v1.2.0/flint_1.2.0_amd64.deb
+sudo apt install ./flint_1.2.0_amd64.deb
 ```
 
 On Linux, Flint offers new versions and opens the release page; it does not install them in place.
