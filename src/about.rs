@@ -79,6 +79,8 @@ pub fn page(ui: &mut Ui, pal: &Palette, icon: &TextureHandle, update: &UpdateLin
             });
         }
         widgets::centered_row(ui, "update", |ui| {
+            // The button's height from the start, so the text sits on the button's middle.
+            ui.set_min_height(26.0);
             if !update.failed {
                 ui.label(muted(&update.text));
                 ui.add_space(4.0);

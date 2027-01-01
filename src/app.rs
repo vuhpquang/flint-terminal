@@ -222,6 +222,7 @@ pub struct FlintApp {
     test_cleared: bool,
     test_newtab: bool,
     test_picture: bool,
+    test_dialogs: bool,
     rename_buf: String,
     rename_focus: bool,
     last_title: String,
@@ -317,6 +318,7 @@ impl FlintApp {
             test_cleared: false,
             test_newtab: false,
             test_picture: false,
+            test_dialogs: false,
             rename_buf: String::new(),
             rename_focus: false,
             last_title: String::new(),
@@ -338,19 +340,6 @@ impl FlintApp {
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
         app.quit_prompt = std::env::var_os("FLINT_SHOW_QUIT").is_some();
-        if std::env::var_os("FLINT_SHOW_WHATS_NEW").is_some() {
-            app.show_whats_new(&cc.egui_ctx);
-        }
-        // An offer with made-up notes; its file does not exist, so nothing can be installed from it.
-        if std::env::var_os("FLINT_SHOW_UPDATE").is_some() {
-            let rel = Release {
-                version: "9.9.9".into(),
-                notes: "## What's new\n- A longer note, to see how a bullet wraps when it does not fit on one line of the dialog.\n- A short one.\n\n## Fixes\n- Another short one.".into(),
-                asset_url: String::new(),
-            };
-            app.offer = Some(rel.clone());
-            app.latest = Latest::Newer(rel);
-        }
         app.font_picker = std::env::var_os("FLINT_SHOW_FONTS").is_some();
         if app.font_picker {
             app.font_db = Some(fonts::load_database());
@@ -2097,8 +2086,9 @@ impl FlintApp {
                     if let Some(colors) = self.settings.term_colors.as_mut() {
                         widgets::divider(ui, pal);
                         widgets::row(ui, pal, "Text and background", None, |ui| {
-                            *changed |= hex_button(ui, &mut colors.fg);
+                            // Right to left: the background is the last one, at the far edge.
                             *changed |= hex_button(ui, &mut colors.bg);
+                            *changed |= hex_button(ui, &mut colors.fg);
                         });
                         widgets::divider(ui, pal);
                         widgets::row(ui, pal, "ANSI colors", None, |ui| {
@@ -2159,7 +2149,7 @@ impl FlintApp {
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Open files with", Some("Runs for file:line links; leave it empty for the default text editor"), |ui| {
                         *changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.settings.editor).desired_width(200.0).hint_text("code -g {file}:{line}"))
+                            .add(egui::TextEdit::singleline(&mut self.settings.editor).desired_width(200.0).background_color(pal.track).hint_text(RichText::new("code -g {file}:{line}").color(pal.muted)))
                             .changed();
                     });
                     // Only macOS has it, so the row is only there.
@@ -2179,7 +2169,7 @@ impl FlintApp {
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Shell", None, |ui| {
                         *changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.settings.shell).desired_width(180.0).hint_text("Login shell"))
+                            .add(egui::TextEdit::singleline(&mut self.settings.shell).desired_width(200.0).background_color(pal.track).hint_text(RichText::new("Login shell").color(pal.muted)))
                             .changed();
                     });
                 });
@@ -2191,13 +2181,9 @@ impl FlintApp {
                         }
                     });
                     widgets::divider(ui, pal);
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.set_max_width(ui.available_width() - 14.0);
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(PROMPT_SNIPPET).monospace()).wrap());
                     });
-                    ui.add_space(8.0);
                 });
             }
             SettingsPage::Updates => {
@@ -2286,7 +2272,7 @@ impl FlintApp {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let edit = ui.add(egui::TextEdit::singleline(&mut query).desired_width(200.0).hint_text("Find in terminal"));
+                            let edit = ui.add(egui::TextEdit::singleline(&mut query).desired_width(200.0).hint_text(RichText::new("Find in terminal").color(pal.muted)));
                             if focus {
                                 edit.request_focus();
                                 focus = false;
@@ -2638,12 +2624,33 @@ impl FlintApp {
                 WhatsNew::Notes(notes) => widgets::notes(ui, &pal, notes, 300.0),
             }
             ui.add_space(16.0);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            widgets::button_row(ui, |ui| {
                 close |= widgets::primary_button(ui, &pal, "Close", true).clicked();
             });
         });
         if close {
             self.whats_new = None;
+        }
+    }
+
+    /// Testing aid: FLINT_SHOW_WHATS_NEW and FLINT_SHOW_UPDATE open their dialog after a second, over what is there.
+    fn test_dialogs(&mut self, ctx: &egui::Context) {
+        if self.test_dialogs || self.started_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.test_dialogs = true;
+        if std::env::var_os("FLINT_SHOW_WHATS_NEW").is_some() {
+            self.show_whats_new(ctx);
+        }
+        // An offer with made-up notes; its file does not exist, so nothing can be installed from it.
+        if std::env::var_os("FLINT_SHOW_UPDATE").is_some() {
+            let rel = Release {
+                version: "9.9.9".into(),
+                notes: "## What's new\n- A longer note, to see how a bullet wraps when it does not fit on one line of the dialog.\n- A short one.\n\n## Fixes\n- Another short one.".into(),
+                asset_url: String::new(),
+            };
+            self.offer = Some(rel.clone());
+            self.latest = Latest::Newer(rel);
         }
     }
 
@@ -2806,6 +2813,7 @@ impl eframe::App for FlintApp {
         self.update_offer_ui(ctx);
         self.whats_new_ui(ctx);
         self.settings_ui(ctx);
+        self.test_dialogs(ctx);
         self.take_picture(ctx);
 
         // The window title only changes when the tab does, not every frame.

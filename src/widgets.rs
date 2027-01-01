@@ -26,7 +26,7 @@ pub fn divider(ui: &mut Ui, pal: &Palette) {
 /// One row: the label on the left, the control on the right. `info` is the one sentence the label cannot say
 /// alone; it sits behind a small (i), never under the label.
 pub fn row(ui: &mut Ui, pal: &Palette, label: &str, info: Option<&str>, control: impl FnOnce(&mut Ui)) {
-    row_frame(ui, control, |ui, _| {
+    row_frame(ui, ROW_HEIGHT, control, |ui| {
         ui.label(RichText::new(label).size(13.0).color(pal.text));
         if let Some(text) = info {
             info_mark(ui, pal, text);
@@ -37,23 +37,36 @@ pub fn row(ui: &mut Ui, pal: &Palette, label: &str, info: Option<&str>, control:
 /// A row with a second line under the label. Only for data ("Last checked 5 min ago") and for what the user
 /// agrees to, never to explain the row.
 pub fn row_detail(ui: &mut Ui, pal: &Palette, label: RichText, detail: Option<&str>, control: impl FnOnce(&mut Ui)) {
-    row_frame(ui, control, |ui, text_width| {
+    // The text stops short of the control. It is laid out first, so the row fits it and it sits in the middle.
+    let width = (ui.available_width() - 14.0 - 240.0).max(120.0);
+    let lines: Vec<_> = [Some(label.size(13.0)), detail.map(|d| RichText::new(d).size(12.0).color(pal.muted))]
+        .into_iter()
+        .flatten()
+        .map(|text| egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body))
+        .collect();
+    let gap = ui.spacing().item_spacing.y;
+    let text_height = lines.iter().map(|g| g.size().y).sum::<f32>() + gap * (lines.len() - 1) as f32;
+    let height = ROW_HEIGHT.max(text_height + 16.0);
+    row_frame(ui, height, control, |ui| {
         ui.vertical(|ui| {
-            ui.set_max_width(text_width);
-            ui.label(label.size(13.0));
-            if let Some(detail) = detail {
-                ui.label(RichText::new(detail).size(12.0).color(pal.muted));
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space((height - text_height) / 2.0);
+            ui.spacing_mut().item_spacing.y = gap;
+            for line in lines {
+                ui.label(line);
             }
         });
     });
 }
 
-/// The shape both rows share. `text` also gets the width it may use, which stops short of the control.
-fn row_frame(ui: &mut Ui, control: impl FnOnce(&mut Ui), text: impl FnOnce(&mut Ui, f32)) {
-    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), egui::Layout::left_to_right(Align::Center), |ui| {
+const ROW_HEIGHT: f32 = 46.0;
+
+/// The shape both rows share: the text, then the control at the right edge.
+fn row_frame(ui: &mut Ui, height: f32, control: impl FnOnce(&mut Ui), text: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(14.0);
-        let text_width = (ui.available_width() - 240.0).max(120.0);
-        text(ui, text_width);
+        text(ui);
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(14.0);
             control(ui);
@@ -137,7 +150,9 @@ pub fn note_lines(notes: &str) -> Vec<NoteLine> {
 pub fn notes(ui: &mut Ui, pal: &Palette, notes: &str, max_height: f32) {
     egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let mut after_bullet = false;
         for (i, line) in note_lines(notes).into_iter().enumerate() {
+            let bullet = matches!(line, NoteLine::Bullet(_));
             match line {
                 NoteLine::Heading(text) => {
                     if i > 0 {
@@ -152,9 +167,13 @@ pub fn notes(ui: &mut Ui, pal: &Palette, notes: &str, max_height: f32) {
                     });
                 }
                 NoteLine::Text(text) => {
+                    if after_bullet {
+                        ui.add_space(8.0);
+                    }
                     ui.label(RichText::new(text).size(12.5).color(pal.muted));
                 }
             }
+            after_bullet = bullet;
         }
     });
 }
@@ -314,12 +333,18 @@ pub fn dialog_text(ui: &mut Ui, pal: &Palette, text: &str) {
 /// Returns (secondary clicked, primary clicked).
 pub fn dialog_actions(ui: &mut Ui, pal: &Palette, secondary: &str, primary: &str, primary_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
-    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+    button_row(ui, |ui| {
         out.1 = primary_button(ui, pal, primary, primary_enabled).clicked();
         ui.add_space(8.0);
         out.0 = button(ui, pal, secondary, true).clicked();
     });
     out
+}
+
+/// Buttons at the right edge, the first one rightmost. The row is as high as a button: a plain right-to-left
+/// layout takes all the height there is, and a dialog with something under its buttons then grows in every frame.
+pub fn button_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 26.0), egui::Layout::right_to_left(Align::Center), add);
 }
 
 /// One item of a menu: a full-width row, highlighted on hover.
@@ -384,7 +409,67 @@ pub fn list_item(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{NoteLine, note_lines};
+    use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
+
+    use super::{NoteLine, button, dialog, dialog_actions, note_lines, row};
+    use crate::theme::Palette;
+
+    /// One frame without a window: the texts it painted, with their places.
+    fn frame(ctx: &egui::Context, time: f64, events: Vec<Event>, add: impl FnMut(&egui::Context)) -> Vec<(String, Pos2)> {
+        fn texts(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+                Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
+        let output = ctx.run(RawInput { screen_rect, time: Some(time), events, ..Default::default() }, add);
+        let mut out = Vec::new();
+        output.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        out
+    }
+
+    #[test]
+    fn the_info_mark_shows_its_sentence_on_hover_and_on_focus() {
+        const SENTENCE: &str = "Applies to new tabs";
+        let pal = Palette::new(false);
+        let add = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| row(ui, &pal, "Scrollback", Some(SENTENCE), |_| {}));
+        };
+        let shown = |texts: &[(String, Pos2)]| texts.iter().any(|(t, _)| t == SENTENCE);
+
+        let ctx = egui::Context::default();
+        let first = frame(&ctx, 0.0, vec![], add);
+        assert!(!shown(&first) && first.iter().any(|(t, _)| t == "Scrollback"));
+        let mark = first.iter().find(|(t, _)| t == "i").expect("the (i)").1 + Vec2::new(1.0, 5.0);
+        frame(&ctx, 1.0, vec![Event::PointerMoved(mark)], add);
+        let hovered = (2..6).any(|t| shown(&frame(&ctx, t as f64, vec![], add)));
+        assert!(hovered, "no sentence under the pointer");
+
+        let ctx = egui::Context::default();
+        frame(&ctx, 0.0, vec![], add);
+        let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        frame(&ctx, 1.0, vec![tab], add);
+        let focused = (2..6).any(|t| shown(&frame(&ctx, t as f64, vec![], add)));
+        assert!(focused, "no sentence on keyboard focus");
+    }
+
+    #[test]
+    fn a_dialog_with_something_under_its_buttons_keeps_its_height() {
+        let pal = Palette::new(false);
+        let ctx = egui::Context::default();
+        for t in 0..20 {
+            frame(&ctx, t as f64, vec![], |ctx| {
+                dialog(ctx, &pal, "test-dialog", 380.0, "Title", |ui| {
+                    dialog_actions(ui, &pal, "Later", "Now", true);
+                    button(ui, &pal, "Under the buttons", true);
+                });
+            });
+        }
+        let height = ctx.memory(|m| m.area_rect(egui::Id::new("test-dialog"))).expect("the dialog").height();
+        assert!(height < 160.0, "the dialog is {height} high");
+    }
 
     #[test]
     fn release_notes_become_headings_bullets_and_text() {

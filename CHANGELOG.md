@@ -8,6 +8,8 @@
 - The Flint menu on the Mac has About, Check for Updates…, Settings… (⌘,) and Quit (⌘Q). Quit in the menu now asks first, as ⌘Q does.
 - Release notes are laid out as headings and bullets in the update window.
 - Dialogs open above Settings, and Esc closes only the one in front.
+- The update window no longer grows to the full height of Flint's window.
+- Settings: text fields can be seen in the light theme, and Custom colors shows the text color before the background, as its label says.
 
 ## 1.0.0
 
