@@ -33,6 +33,7 @@ use crate::settings::Settings;
 use crate::telemetry::Telemetry;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::updater::{self, InstallError, Release};
+use crate::whats_new::Seen;
 use crate::util::{cwd_of, foreground_program, git_branch, now_secs, shell_of, short_name};
 
 const PAD: f32 = 8.0;
@@ -87,9 +88,28 @@ struct Probe {
 
 enum UpdateMsg {
     Checked { manual: bool, result: Result<Option<Release>, String> },
-    Installed(Result<(), InstallError>),
-    /// The running version's release notes, or `None` when it has no release.
-    Notes(Result<Option<String>, String>),
+    /// A release is verified and waits for Flint to quit, or is not.
+    Downloaded { release: Release, result: Result<(), InstallError> },
+    /// The running version's release notes, or `None` when it has no release. `asked`: for the What's New button;
+    /// otherwise for the card that opens by itself.
+    Notes { asked: bool, result: Result<Option<String>, String> },
+}
+
+/// A download on its way, and who wanted it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Download {
+    /// The Install Update button: Flint quits and opens again when it is there.
+    Asked,
+    /// "Install updates automatically": it waits until Flint quits.
+    ByItself,
+}
+
+/// What a check does with the newer version it found, besides showing it in Settings.
+#[derive(Debug, PartialEq)]
+enum Found {
+    Offer,
+    Install,
+    Nothing,
 }
 
 /// What the checks of this session found.
@@ -104,6 +124,16 @@ enum WhatsNew {
     Loading,
     Notes(String),
     Failed(String),
+}
+
+/// The What's New card that opens by itself after an update.
+#[derive(Debug, PartialEq)]
+enum News {
+    /// Nothing to show: no update, shown already, or opened by hand.
+    Done,
+    Loading,
+    Ready(String),
+    Open(String),
 }
 
 /// The title a shell's prompt hook sets before each prompt (see the Settings → Terminal snippet).
@@ -157,9 +187,18 @@ pub struct FlintApp {
     update_tx: Sender<UpdateMsg>,
     update_rx: Receiver<UpdateMsg>,
     checking: bool,
-    installing: bool,
+    downloading: Option<Download>,
+    /// The version that waits to be put in place when Flint quits.
+    waiting: Option<String>,
+    /// The user asked for the waiting version, so it goes in whatever the switch says.
+    asked_install: bool,
+    /// Open Flint again after quitting.
+    reopen: bool,
     latest: Latest,
     whats_new: Option<WhatsNew>,
+    /// What's New after an update: the notes wait here until they have been shown once, and the card until it is closed.
+    news: News,
+    seen: Seen,
     /// The app icon as About draws it, loaded the first time.
     app_icon: Option<egui::TextureHandle>,
     update_error: Option<String>,
@@ -238,6 +277,10 @@ impl FlintApp {
         let (probe_tx, probe_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let version = env!("CARGO_PKG_VERSION").to_string();
+        // A window opened with ⌘N leaves What's New to the main one.
+        let ephemeral = std::env::args().any(|a| a == "--new-window");
+        let seen = Seen::new(&crate::settings::config_dir());
+        let news_due = seen.is_due(&version, &settings.last_version) && !ephemeral;
         let mut telemetry = Telemetry::new(&settings.install_id);
         if !settings.last_version.is_empty() && settings.last_version != version {
             telemetry.record(
@@ -272,9 +315,14 @@ impl FlintApp {
             update_tx,
             update_rx,
             checking: false,
-            installing: false,
+            downloading: None,
+            waiting: None,
+            asked_install: false,
+            reopen: false,
             latest: Latest::Unknown,
             whats_new: None,
+            news: News::Done,
+            seen,
             app_icon: None,
             update_error: None,
             telemetry,
@@ -309,7 +357,7 @@ impl FlintApp {
             closed_cwds: Vec::new(),
             last_bell: None,
             close_confirm: None,
-            ephemeral: std::env::args().any(|a| a == "--new-window"),
+            ephemeral,
             menu_ready: false,
             tab_press: None,
             tab_dragging: false,
@@ -347,6 +395,10 @@ impl FlintApp {
         app.font_picker = std::env::var_os("FLINT_SHOW_FONTS").is_some();
         if app.font_picker {
             app.font_db = Some(fonts::load_database());
+        }
+        if news_due {
+            app.news = News::Loading;
+            app.load_notes(&cc.egui_ctx, false);
         }
         app.bench_setup(&cc.egui_ctx);
         app
@@ -1000,7 +1052,8 @@ impl FlintApp {
     // Updates
 
     fn start_check(&mut self, ctx: &egui::Context, manual: bool) {
-        if self.checking {
+        // While a version is being downloaded there is nothing else to find.
+        if self.checking || self.downloading.is_some() {
             return;
         }
         self.checking = true;
@@ -1025,12 +1078,16 @@ impl FlintApp {
                     self.settings.save();
                     match result {
                         Ok(Some(rel)) => {
-                            let snoozed = now_secs() < self.settings.snoozed_until;
-                            let skipped = self.settings.skipped_version.as_deref() == Some(rel.version.as_str());
-                            if manual {
-                                self.offer = Some(rel.clone());
-                            } else if !snoozed && !skipped && self.settings.check_updates {
-                                self.offer = Some(rel.clone());
+                            let waits = self.waiting.as_deref() == Some(rel.version.as_str());
+                            match on_newer(&self.settings, manual, &rel.version, now_secs()) {
+                                // Asked for already, but Flint did not quit for it: nothing to ask again.
+                                Found::Offer if waits && self.asked_install && !manual => {}
+                                Found::Offer => self.offer = Some(rel.clone()),
+                                // One window does it, and not while the user has an offer open to decide on.
+                                Found::Install if !self.ephemeral && !waits && self.offer.is_none() => {
+                                    self.download(ctx, rel.clone(), Download::ByItself);
+                                }
+                                Found::Install | Found::Nothing => {}
                             }
                             self.latest = Latest::Newer(rel);
                         }
@@ -1042,16 +1099,37 @@ impl FlintApp {
                         }
                     }
                 }
-                UpdateMsg::Installed(Ok(())) => {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                UpdateMsg::Downloaded { release, result } => {
+                    let asked = self.downloading.take() == Some(Download::Asked);
+                    match result {
+                        // Closed the offer while it was downloading: then not now.
+                        Ok(()) if asked && self.offer.is_none() => {}
+                        Ok(()) => {
+                            self.waiting = Some(release.version);
+                            if asked {
+                                self.asked_install = true;
+                                self.reopen = true;
+                                self.offer = None;
+                                // Asks first, as every way to quit does.
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        }
+                        Err(e) => {
+                            // Only the fixed code goes to usage data; the message stays on screen.
+                            self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.code }));
+                            if asked {
+                                self.update_error = Some(e.message);
+                            } else if e.code != "download" {
+                                // Trying again would not help, so the user hears of the version the usual way. A download
+                                // that was cut short says nothing: the next check tries again.
+                                self.settings.failed_version = Some(release.version.clone());
+                                self.settings.save();
+                                self.offer = Some(release);
+                            }
+                        }
+                    }
                 }
-                UpdateMsg::Installed(Err(e)) => {
-                    self.installing = false;
-                    // Only the fixed code goes to usage data; the message stays on screen.
-                    self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.code }));
-                    self.update_error = Some(e.message);
-                }
-                UpdateMsg::Notes(result) => {
+                UpdateMsg::Notes { asked: true, result } => {
                     // Closed while it was loading: nothing to show any more.
                     if self.whats_new.is_some() {
                         self.whats_new = Some(match result {
@@ -1061,40 +1139,77 @@ impl FlintApp {
                         });
                     }
                 }
+                UpdateMsg::Notes { asked: false, result } => {
+                    if self.news == News::Loading {
+                        // Without notes (no connection, a build that is not out yet) the next start tries again.
+                        self.news = match result {
+                            Ok(Some(notes)) if !notes.trim().is_empty() => News::Ready(notes),
+                            _ => News::Done,
+                        };
+                    }
+                }
             }
         }
         // Automatic checks: 10 s after launch, then every 6 h, only while enabled.
-        if self.settings.check_updates && !self.checking && Instant::now() >= self.next_auto_check {
+        if self.settings.check_updates && !self.checking && self.downloading.is_none() && Instant::now() >= self.next_auto_check {
             self.next_auto_check = Instant::now() + UPDATE_EVERY;
             self.start_check(ctx, false);
         }
         ctx.request_repaint_after(UPDATE_FIRST);
     }
 
-    fn install_offer(&mut self, ctx: &egui::Context) {
-        let Some(rel) = self.offer.clone() else { return };
-        self.installing = true;
-        self.update_error = None;
+    /// Download and verify a release in the background. `updater::put_in_place` does the rest when Flint quits.
+    fn download(&mut self, ctx: &egui::Context, release: Release, download: Download) {
+        self.downloading = Some(download);
+        if download == Download::Asked {
+            self.update_error = None;
+        }
         let tx = self.update_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(UpdateMsg::Installed(updater::install(&rel)));
+            let result = updater::download(&release);
+            let _ = tx.send(UpdateMsg::Downloaded { release, result });
             ctx.request_repaint();
         });
+    }
+
+    /// The last thing before Flint ends: put a waiting version in place, for the next start.
+    fn finish_update(&mut self) {
+        // Another window may have changed the switch, or downloaded the version that waits.
+        let mut saved = Settings::load();
+        let asked = self.asked_install;
+        match updater::put_in_place(self.reopen, |version| asked || saved.installs_by_itself(version)) {
+            Ok(_) => {}
+            Err(e) => {
+                self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.code }));
+                // The copy that is there stays, and the next check offers the version instead.
+                if let Some(version) = self.waiting.take() {
+                    saved.failed_version = Some(version);
+                    saved.save();
+                }
+            }
+        }
+        if self.reopen {
+            updater::reopen();
+        }
     }
 
     /// What is known about updates, for About and Settings → Updates.
     fn update_line(&self) -> UpdateLine {
         let last = (self.settings.last_checked > 0).then(|| format!("Last checked {}", ago(self.settings.last_checked)));
-        let busy = self.checking || self.installing;
-        let (text, checked) = if self.installing {
+        let busy = self.checking || self.downloading.is_some();
+        let waiting = self.waiting.as_deref().filter(|v| self.asked_install || self.settings.installs_by_itself(v));
+        let (text, checked) = if self.downloading == Some(Download::Asked) {
             ("Installing…".to_string(), None)
+        } else if self.downloading.is_some() {
+            ("Downloading…".to_string(), None)
         } else if self.checking {
             ("Checking for updates…".to_string(), None)
         } else if let Some(error) = &self.update_error {
             (error.clone(), None)
         } else {
             match &self.latest {
+                Latest::Newer(rel) if waiting == Some(rel.version.as_str()) => (format!("Flint {} is ready for the next start", rel.version), last),
                 Latest::Newer(rel) => (format!("Flint {} is available", rel.version), last),
                 Latest::Current => ("Flint is up to date".to_string(), last),
                 Latest::Unknown => (last.unwrap_or_else(|| "Not checked yet".to_string()), None),
@@ -1121,10 +1236,19 @@ impl FlintApp {
     fn show_whats_new(&mut self, ctx: &egui::Context) {
         self.feature("whats_new");
         self.whats_new = Some(WhatsNew::Loading);
+        // Opened by hand: then it does not open by itself any more.
+        if self.news != News::Done {
+            self.news = News::Done;
+            self.seen.record(env!("CARGO_PKG_VERSION"));
+        }
+        self.load_notes(ctx, true);
+    }
+
+    fn load_notes(&self, ctx: &egui::Context, asked: bool) {
         let tx = self.update_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(UpdateMsg::Notes(updater::release_notes(env!("CARGO_PKG_VERSION"))));
+            let _ = tx.send(UpdateMsg::Notes { asked, result: updater::release_notes(env!("CARGO_PKG_VERSION")) });
             ctx.request_repaint();
         });
     }
@@ -2200,17 +2324,36 @@ impl FlintApp {
             SettingsPage::Updates => {
                 section_label(ui, pal, "UPDATES");
                 let update = self.update_line();
-                let mut clicked = false;
+                let (mut clicked, mut auto_install_changed) = (false, false);
                 widgets::card(ui, pal, |ui| {
                     widgets::row(ui, pal, "Check for updates automatically", None, |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.check_updates).clicked();
                     });
                     widgets::divider(ui, pal);
+                    // Only where Flint can replace itself. It needs the checks: without them the row is greyed out.
+                    if updater::CAN_INSTALL {
+                        ui.add_enabled_ui(self.settings.check_updates, |ui| {
+                            widgets::row(ui, pal, "Install updates automatically", None, |ui| {
+                                if widgets::toggle(ui, pal, &mut self.settings.auto_install).clicked() {
+                                    *changed = true;
+                                    auto_install_changed = true;
+                                }
+                            });
+                        });
+                        widgets::divider(ui, pal);
+                    }
                     let color = if update.failed { pal.attention } else { pal.text };
                     widgets::row_detail(ui, pal, RichText::new(&update.text).color(color), update.checked.as_deref(), |ui| {
                         clicked = about::update_button(ui, pal, &update);
                     });
                 });
+                if auto_install_changed && self.settings.auto_install {
+                    self.feature("auto_install");
+                    // Wanted now: a reminder set before does not hold it back, and a version known already goes first.
+                    self.settings.snoozed_until = 0;
+                    self.settings.failed_version = None;
+                    self.next_auto_check = Instant::now();
+                }
                 if clicked {
                     self.update_clicked(check_now);
                 }
@@ -2396,6 +2539,8 @@ impl FlintApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if cancel {
             self.quit_prompt = false;
+            // An update that waits is used at the next start, but quitting later does not open Flint again.
+            self.reopen = false;
         }
     }
 
@@ -2558,7 +2703,7 @@ impl FlintApp {
     fn update_offer_ui(&mut self, ctx: &egui::Context) {
         let Some(rel) = self.offer.clone() else { return };
         let pal = self.pal;
-        let installing = self.installing;
+        let installing = self.downloading.is_some();
         let error = self.update_error.clone();
         // Enter is the button: it installs (or opens the release page). Esc and a click outside remind tomorrow.
         // The keys are used up here, so Settings behind the dialog does not act on them too.
@@ -2600,7 +2745,7 @@ impl FlintApp {
         let accept = accepted.then(|| accept_update(installing, updater::CAN_INSTALL)).flatten();
         if let Some(accept) = accept {
             match accept {
-                Accept::Install => self.install_offer(ctx),
+                Accept::Install => self.download(ctx, rel, Download::Asked),
                 Accept::OpenPage => crate::util::open_url(&updater::release_page(&rel.version)),
             }
         } else if remind {
@@ -2609,6 +2754,7 @@ impl FlintApp {
             self.settings.save();
         } else if skip_version {
             self.settings.skipped_version = Some(rel.version.clone());
+            self.asked_install = false;
             self.offer = None;
             self.settings.save();
         } else if skip_all {
@@ -2638,6 +2784,31 @@ impl FlintApp {
         });
         if close {
             self.whats_new = None;
+        }
+    }
+
+    /// What's New after an update, once per version. Flint may be restoring a session and someone may be typing, so this
+    /// is a card in the corner and not a dialog: it takes no key, dims nothing, and waits while a dialog is open.
+    fn news_ui(&mut self, ctx: &egui::Context) {
+        if self.confirm_open() || self.font_picker {
+            return;
+        }
+        if let News::Ready(notes) = &self.news {
+            self.news = News::Open(notes.clone());
+            // Shown once is enough: a restart does not bring it back, closed or not.
+            self.seen.record(env!("CARGO_PKG_VERSION"));
+        }
+        let News::Open(notes) = &self.news else { return };
+        let pal = self.pal;
+        let mut close = false;
+        let title = format!("What's New in Flint {}", env!("CARGO_PKG_VERSION"));
+        widgets::corner_card(ctx, &pal, "news-card", &title, |ui, height| {
+            widgets::notes(ui, &pal, notes, height);
+            ui.add_space(12.0);
+            widgets::button_row(ui, |ui| close = widgets::button(ui, &pal, "Close", true).clicked());
+        });
+        if close {
+            self.news = News::Done;
         }
     }
 
@@ -2721,6 +2892,20 @@ impl FlintApp {
             self.test_picture = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
         }
+    }
+}
+
+/// What a check that found a newer version leads to. A check the user asked for always offers it. A background check
+/// respects "Remind Me Tomorrow", "Skip This Version" and the two switches of Settings → Updates.
+fn on_newer(settings: &Settings, manual: bool, version: &str, now: i64) -> Found {
+    if manual {
+        Found::Offer
+    } else if !settings.check_updates || now < settings.snoozed_until || settings.skipped_version.as_deref() == Some(version) {
+        Found::Nothing
+    } else if settings.installs_by_itself(version) {
+        Found::Install
+    } else {
+        Found::Offer
     }
 }
 
@@ -2891,6 +3076,7 @@ impl eframe::App for FlintApp {
         self.update_offer_ui(ctx);
         self.whats_new_ui(ctx);
         self.settings_ui(ctx);
+        self.news_ui(ctx);
         self.test_dialogs(ctx);
         self.take_picture(ctx);
 
@@ -2925,6 +3111,7 @@ impl eframe::App for FlintApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::util::set_secure_input(false);
         self.save_session();
+        self.finish_update();
         self.telemetry.maybe_flush(true);
     }
 }
@@ -3295,6 +3482,46 @@ mod keyboard_tests {
         // In a dialog Tab does go from button to button; closing it gives the keyboard back.
         assert!(frame(vec![tab_key], &|_| {}));
         assert!(!frame(vec![], &release_focus));
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::{Found, on_newer};
+    use crate::settings::Settings;
+    use crate::updater::CAN_INSTALL;
+
+    const NOW: i64 = 1_000_000;
+
+    #[test]
+    fn a_background_check_offers_installs_or_keeps_quiet() {
+        let found = |s: &Settings| on_newer(s, false, "1.3.0", NOW);
+        let base = Settings::default();
+        assert_eq!(found(&base), Found::Offer);
+
+        let on = Settings { auto_install: true, ..base.clone() };
+        assert_eq!(found(&on), if CAN_INSTALL { Found::Install } else { Found::Offer });
+        // What failed once is offered, the next version is tried again.
+        assert_eq!(found(&Settings { failed_version: Some("1.3.0".into()), ..on.clone() }), Found::Offer);
+        assert_eq!(found(&Settings { failed_version: Some("1.2.9".into()), ..on.clone() }), found(&on));
+
+        for s in [base, on] {
+            assert_eq!(found(&Settings { check_updates: false, ..s.clone() }), Found::Nothing);
+            assert_eq!(found(&Settings { snoozed_until: NOW + 60, ..s.clone() }), Found::Nothing);
+            assert_eq!(found(&Settings { skipped_version: Some("1.3.0".into()), ..s.clone() }), Found::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_check_by_hand_always_offers() {
+        let s = Settings {
+            auto_install: true,
+            check_updates: false,
+            snoozed_until: NOW + 60,
+            skipped_version: Some("1.3.0".into()),
+            ..Settings::default()
+        };
+        assert_eq!(on_newer(&s, true, "1.3.0", NOW), Found::Offer);
     }
 }
 

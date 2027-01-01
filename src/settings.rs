@@ -1,6 +1,6 @@
 //! User settings, stored as JSON in the app's config folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,10 @@ pub struct Settings {
     pub share_usage: bool,
     /// `false`: no automatic update prompts. Manual "Check for Updates" still works.
     pub check_updates: bool,
+    /// An update a background check finds is downloaded and used from the next start. Only while `check_updates` is on.
+    pub auto_install: bool,
+    /// A version that could not be installed that way: it is offered instead.
+    pub failed_version: Option<String>,
     /// Unix seconds. No update prompt before this time.
     pub snoozed_until: i64,
     /// A version the user chose to skip. Only that version is hidden.
@@ -90,6 +94,8 @@ impl Default for Settings {
             font_size: 13.0,
             share_usage: true,
             check_updates: true,
+            auto_install: false,
+            failed_version: None,
             snoozed_until: 0,
             skipped_version: None,
             last_checked: 0,
@@ -124,24 +130,73 @@ pub fn config_dir() -> PathBuf {
         .join("Flint")
 }
 
-fn path() -> PathBuf {
-    config_dir().join("settings.json")
-}
+const FILE: &str = "settings.json";
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(path())
+        Settings::load_from(&config_dir())
+    }
+
+    fn load_from(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(FILE))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let dir = config_dir();
-        if std::fs::create_dir_all(&dir).is_ok() {
+        self.save_to(&config_dir());
+    }
+
+    fn save_to(&self, dir: &Path) {
+        if std::fs::create_dir_all(dir).is_ok() {
             if let Ok(json) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(path(), json);
+                let _ = std::fs::write(dir.join(FILE), json);
             }
         }
+    }
+
+    /// Whether Flint may put this version in place without being asked.
+    pub fn installs_by_itself(&self, version: &str) -> bool {
+        crate::updater::CAN_INSTALL
+            && self.check_updates
+            && self.auto_install
+            && self.skipped_version.as_deref() != Some(version)
+            && self.failed_version.as_deref() != Some(version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updater::CAN_INSTALL;
+
+    #[test]
+    fn updates_are_installed_by_themselves_only_when_switched_on() {
+        let mut s = Settings::default();
+        assert!(s.check_updates && !s.auto_install, "off by default");
+        assert!(!s.installs_by_itself("1.2.0"));
+        s.auto_install = true;
+        assert_eq!(s.installs_by_itself("1.2.0"), CAN_INSTALL);
+        s.check_updates = false;
+        assert!(!s.installs_by_itself("1.2.0"), "not while automatic checks are off");
+        s.check_updates = true;
+        s.skipped_version = Some("1.2.0".into());
+        s.failed_version = Some("1.3.0".into());
+        assert!(!s.installs_by_itself("1.2.0") && !s.installs_by_itself("1.3.0"));
+        assert_eq!(s.installs_by_itself("1.4.0"), CAN_INSTALL);
+    }
+
+    #[test]
+    fn the_switch_is_kept_and_older_settings_have_it_off() {
+        let dir = std::env::temp_dir().join(format!("flint-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Settings { auto_install: true, check_updates: false, ..Settings::default() }.save_to(&dir);
+        let s = Settings::load_from(&dir);
+        assert!(s.auto_install && !s.check_updates, "its value stays while the checks are off");
+        std::fs::write(dir.join(FILE), r#"{"check_updates":true,"last_version":"1.1.0"}"#).unwrap();
+        let s = Settings::load_from(&dir);
+        assert!(!s.auto_install && s.last_version == "1.1.0");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

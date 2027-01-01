@@ -23,6 +23,7 @@ mod telemetry;
 mod theme;
 mod updater;
 mod util;
+mod whats_new;
 mod widgets;
 
 /// The app icon, 256 × 256 RGBA (drawn by `scripts/make-icon.swift`).

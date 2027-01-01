@@ -344,6 +344,31 @@ pub fn dialog(ctx: &egui::Context, pal: &Palette, id: &str, width: f32, title: &
         });
 }
 
+/// A card in the bottom right corner, for something worth knowing that can wait. What is behind it stays in use: nothing
+/// is dimmed and no key goes to it. It is under every menu and dialog. `contents` gets the height its text may take.
+pub fn corner_card(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, contents: impl FnOnce(&mut Ui, f32)) {
+    const MARGIN: f32 = 16.0;
+    const PADDING: f32 = 16.0;
+    let room = ctx.content_rect().size() - Vec2::splat(2.0 * (MARGIN + PADDING));
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::splat(-MARGIN))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(14.0)
+                .inner_margin(egui::Margin::same(PADDING as i8))
+                .show(ui, |ui| {
+                    ui.set_width(room.x.min(320.0));
+                    ui.label(RichText::new(title).size(15.0).color(pal.text).strong());
+                    ui.add_space(6.0);
+                    // The title, the button and the gaps between them take about 80.
+                    contents(ui, (room.y - 80.0).clamp(40.0, 200.0));
+                });
+        });
+}
+
 /// A dialog's body text.
 pub fn dialog_text(ui: &mut Ui, pal: &Palette, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(pal.muted));
