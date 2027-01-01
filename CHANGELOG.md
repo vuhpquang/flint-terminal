@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+- The first full version, for macOS. Linux and Windows follow later; 0.2.5 stays the newest one there.
+- Flint is open source under the MIT license. The licences of the work it is built on come with the app (`THIRD-PARTY-NOTICES.txt`).
+- Update messages and the note under an ended command are in Vietnamese, like the rest of Settings.
+- Settings → Terminal: no double line between two groups of rows.
+- Linux and Windows: a version that is out only for the Mac is no longer offered, and the install scripts take the newest version that has a build for the system.
+
+## 0.2.1 to 0.2.5
 
 - Pictures: programs that use the kitty graphics protocol (Claude Code among them) show images in the pane, on macOS and Linux.
 - A very large grey PNG is refused before it is opened: turned into colour it would take four times its size, over the picture memory limit.

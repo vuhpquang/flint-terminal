@@ -2,7 +2,7 @@
 
 A minimal, fast terminal. Vertical tabs, split panes, and a red dot when a tab needs you.
 
-## Features (v0.2.0)
+## Features
 
 - **Vertical tab sidebar.** Each tab shows its folder and git branch. Toggle it with ⌘E.
 - **Split panes.** ⌘D splits right, ⌘⇧D splits down, ⌘⌥← ↑ ↓ → moves focus, ⌘W closes the pane.
@@ -53,12 +53,13 @@ Requires Rust (stable).
 ```sh
 cargo run              # debug build
 cargo test             # unit tests
-scripts/bundle.sh 0.2.0   # dist/Flint.app
+scripts/bundle.sh 1.0.0   # dist/Flint.app
 ```
 
 ## Platforms
 
-macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported.
+macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported, and a new version can reach them
+later than the Mac: 1.0.0 is out for macOS, 0.2.5 is the newest one for Linux and Windows.
 
 ### Install on Linux
 
@@ -66,12 +67,12 @@ macOS 13+ is the main platform. Linux and Windows (both x86_64) are supported.
 # Any distro: installs to ~/.local (no root)
 curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-linux.sh | sh
 
-# Ubuntu 22.04 and later: the .deb from the newest release
-curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/latest/download/flint_0.2.0_amd64.deb
-sudo apt install ./flint_0.2.0_amd64.deb
+# Ubuntu 22.04 and later: the .deb
+curl -fsSLO https://github.com/vuhpquang/flint-terminal/releases/download/v0.2.5/flint_0.2.5_amd64.deb
+sudo apt install ./flint_0.2.5_amd64.deb
 ```
 
-In the second command, replace 0.2.0 with the newest version on the release page. On Linux, Flint offers new versions and opens the release page; it does not install them in place.
+On Linux, Flint offers new versions and opens the release page; it does not install them in place.
 
 Run `flint` from a terminal, or find Flint in the application menu.
 
@@ -99,4 +100,9 @@ Windows shows an "unknown publisher" warning the first time: the build is not co
 
 ## License
 
-All rights reserved for now.
+[MIT](LICENSE). Flint is built on [alacritty_terminal](https://github.com/alacritty/alacritty) (Apache 2.0),
+[egui](https://github.com/emilk/egui) (MIT or Apache 2.0) and other open source work, and ships the JetBrains Mono font
+(SIL OFL 1.1) with the Nerd Fonts icons. Their licences are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which
+also comes with the app (`Flint.app/Contents/Resources`).
+
+© 2026–2027 Ha Phung Quang Vu · [vuhpquang.com](https://vuhpquang.com)

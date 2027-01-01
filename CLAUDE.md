@@ -19,6 +19,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, signed with the stable
   `Flint Self-Signed` identity (create it once: `~/.config/flint-signing/`, see Gotchas).
 - Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
+- `scripts/third-party-notices.py` — rewrites `THIRD-PARTY-NOTICES.txt` (licences of the crates and the font; it ships in
+  the app, the Linux and the Windows packages). Run it after a change in `Cargo.lock` and commit the result.
 - Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office),
   then `scripts/release-linux.sh vX.Y.Z` (builds the Linux tar.gz and .deb in Actions, attaches them).
 - Windows: `.github/workflows/windows.yml` builds `flint-X.Y.Z-windows-x86_64.zip` in Actions (run by hand on
@@ -47,6 +49,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - Usage data: `Settings.share_usage` gates every event. Never put a path, a command, a file name or
   terminal output in an event. The source `flint-terminal` must exist in `projects/pulse/src/sources.ts`
   and be deployed before a release ships, or every event gets a 400.
+- The Mac goes first; Linux and Windows files may follow later (1.0.0 is Mac only, decided 2027-01-01). So a build offers only
+  a release with its own platform's file, and the install scripts take the newest release that has one.
 - The release asset is `Flint-X.Y.Z.zip` holding `Flint.app`, on a `vX.Y.Z` tag marked Latest.
 
 ## Gotchas
