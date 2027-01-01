@@ -14,6 +14,8 @@ ICON_DIR=dist/icon
 rm -rf "$ICON_DIR" && mkdir -p "$ICON_DIR"
 swift scripts/make-icon.swift "$ICON_DIR" >/dev/null
 iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+# The licences of the crates and the font ask for their texts to travel with the app.
+cp LICENSE THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/"
 sed "s/@VERSION@/$VERSION/g" scripts/Info.plist.in > "$APP/Contents/Info.plist"
 # Sign with the stable self-signed identity. Installed copies only accept updates signed by the
 # same identity, and an ad-hoc signature changes with every build (the designated requirement is

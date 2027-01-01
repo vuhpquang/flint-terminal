@@ -55,16 +55,19 @@ jobs:
           cp target/release/flint "dist/$NAME/flint"
           cp assets/icon/flint-256.png "dist/$NAME/flint.png"
           cp scripts/flint.desktop "dist/$NAME/flint.desktop"
+          cp LICENSE THIRD-PARTY-NOTICES.txt "dist/$NAME/"
           tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
           (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 
           # Debian package: binary, launcher entry and icon under /usr.
           PKG="pkg"
           rm -rf "$PKG" && mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" \
-            "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/256x256/apps"
+            "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/256x256/apps" "$PKG/usr/share/doc/flint"
           install -m 755 target/release/flint "$PKG/usr/bin/flint"
           install -m 644 scripts/flint.desktop "$PKG/usr/share/applications/flint.desktop"
           install -m 644 assets/icon/flint-256.png "$PKG/usr/share/icons/hicolor/256x256/apps/flint.png"
+          cat LICENSE THIRD-PARTY-NOTICES.txt > "$PKG/usr/share/doc/flint/copyright"
+          chmod 644 "$PKG/usr/share/doc/flint/copyright"
           cat > "$PKG/DEBIAN/control" <<EOF
           Package: flint
           Version: ${VERSION}

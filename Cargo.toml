@@ -2,6 +2,10 @@
 name = "flint"
 version = "0.2.5"
 edition = "2024"
+license = "MIT"
+authors = ["Ha Phung Quang Vu"]
+repository = "https://github.com/vuhpquang/flint-terminal"
+publish = false
 
 [dependencies]
 alacritty_terminal = "0.25"

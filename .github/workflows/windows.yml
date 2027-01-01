@@ -46,7 +46,7 @@ jobs:
           $dir = "dist/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item target/release/flint.exe "$dir/flint.exe"
-          Copy-Item README.md "$dir/README.md"
+          Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.txt $dir
           Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
           # Same format as sha256sum, so the installer checks it the same way on every platform.
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
