@@ -9,6 +9,7 @@
 - Release notes are laid out as headings and bullets in the update window.
 - Dialogs open above Settings, and Esc closes only the one in front.
 - The update window no longer grows to the full height of Flint's window.
+- Linux and Windows: Enter in the update window opens the release page, as its button does.
 - Settings: text fields can be seen in the light theme, and Custom colors shows the text color before the background, as its label says.
 
 ## 1.0.0

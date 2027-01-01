@@ -2549,11 +2549,10 @@ impl FlintApp {
         let pal = self.pal;
         let installing = self.installing;
         let error = self.update_error.clone();
-        let can_install = updater::CAN_INSTALL;
-        // Enter installs (or opens the release page); Esc and a click outside remind tomorrow. The keys are
-        // used up here, so Settings behind the dialog does not act on them too.
+        // Enter is the button: it installs (or opens the release page). Esc and a click outside remind tomorrow.
+        // The keys are used up here, so Settings behind the dialog does not act on them too.
         let (enter, esc) = dialog_keys(ctx);
-        let mut install = !installing && enter;
+        let mut accepted = enter;
         let mut remind = esc || widgets::dialog_backdrop(ctx, "update-backdrop");
         let mut skip_version = false;
         let mut skip_all = false;
@@ -2569,7 +2568,7 @@ impl FlintApp {
                 ui.label(RichText::new(err).color(pal.attention).size(12.0));
             }
             ui.add_space(16.0);
-            let primary = if !can_install {
+            let primary = if !updater::CAN_INSTALL {
                 "Open Release Page"
             } else if installing {
                 "Installing…"
@@ -2578,13 +2577,7 @@ impl FlintApp {
             };
             let (secondary, clicked) = widgets::dialog_actions(ui, &pal, "Remind Me Tomorrow", primary, !installing);
             remind |= secondary;
-            if clicked {
-                if can_install {
-                    install = true;
-                } else {
-                    crate::util::open_url(&updater::release_page(&rel.version));
-                }
-            }
+            accepted |= clicked;
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let link = |text: &str| egui::Button::new(RichText::new(text).size(12.0).color(pal.muted)).frame(false);
@@ -2593,8 +2586,12 @@ impl FlintApp {
                 skip_all = ui.add(link("Turn Off Automatic Checks")).clicked();
             });
         });
-        if install {
-            self.install_offer(ctx);
+        let accept = accepted.then(|| accept_update(installing, updater::CAN_INSTALL)).flatten();
+        if let Some(accept) = accept {
+            match accept {
+                Accept::Install => self.install_offer(ctx),
+                Accept::OpenPage => crate::util::open_url(&updater::release_page(&rel.version)),
+            }
         } else if remind {
             self.settings.snoozed_until = now_secs() + 86_400;
             self.offer = None;
@@ -2679,9 +2676,29 @@ impl FlintApp {
     }
 }
 
+/// What the update window's main button does, by mouse or by Enter.
+#[derive(Debug, PartialEq)]
+enum Accept {
+    Install,
+    OpenPage,
+}
+
+/// Nothing while an update is being installed. Only the Mac app can install one; elsewhere the release page opens.
+fn accept_update(installing: bool, can_install: bool) -> Option<Accept> {
+    match (installing, can_install) {
+        (true, _) => None,
+        (false, true) => Some(Accept::Install),
+        (false, false) => Some(Accept::OpenPage),
+    }
+}
+
 /// Whether Enter and Esc were pressed, for a dialog over Settings. Takes both keys out of this frame.
+/// A held Enter counts once: the update window stays open, and would open the release page with every repeat.
 fn dialog_keys(ctx: &egui::Context) -> (bool, bool) {
-    ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)))
+    ctx.input_mut(|i| {
+        let held = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, repeat: true, .. }));
+        (i.consume_key(Modifiers::NONE, Key::Enter) && !held, i.consume_key(Modifiers::NONE, Key::Escape))
+    })
 }
 
 /// The app icon as a texture. Mipmaps keep it smooth at About's size, well under its 256 pixels.
@@ -3158,6 +3175,35 @@ mod link_tests {
         assert!(file_link("-rf.rs", Some(&dir)).is_none(), "never an option");
         assert!(file_link("main.rs:1", None).is_none(), "relative needs a folder");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod update_window_tests {
+    use super::{Accept, accept_update, dialog_keys};
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    #[test]
+    fn the_button_and_enter_install_only_where_the_app_can() {
+        assert_eq!(accept_update(false, true), Some(Accept::Install));
+        assert_eq!(accept_update(false, false), Some(Accept::OpenPage));
+        assert_eq!(accept_update(true, true), None);
+        assert_eq!(accept_update(true, false), None);
+    }
+
+    #[test]
+    fn a_held_enter_counts_once() {
+        let ctx = egui::Context::default();
+        let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let frame = |events: Vec<Event>| {
+            let mut keys = (false, false);
+            let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| keys = dialog_keys(ctx));
+            keys
+        };
+        assert_eq!(frame(vec![enter(true)]), (true, false));
+        assert_eq!(frame(vec![enter(true)]), (false, false));
+        assert_eq!(frame(vec![enter(false)]), (false, false));
+        assert_eq!(frame(vec![enter(true)]), (true, false));
     }
 }
 
