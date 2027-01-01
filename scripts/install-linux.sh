@@ -4,7 +4,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-linux.sh | sh
 #
-# It takes the newest release's flint-X.Y.Z-linux-x86_64.tar.gz, checks it against the .sha256 file
+# It takes flint-X.Y.Z-linux-x86_64.tar.gz from the newest release that has one (a version can be out for the Mac
+# first), checks it against the .sha256 file
 # published with it, and installs it. Ubuntu users can instead install the .deb from the same release
 # with: sudo apt install ./flint_X.Y.Z_amd64.deb
 # Remove with: sh install-linux.sh --uninstall
@@ -25,11 +26,12 @@ for tool in curl tar sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing $tool." >&2; exit 1; }
 done
 
-API="https://api.github.com/repos/${REPO}/releases/latest"
+# Newest first, so the first match is the newest Linux build.
+API="https://api.github.com/repos/${REPO}/releases?per_page=30"
 echo "Looking up the newest Flint release..."
 JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API")"
 URL="$(printf '%s' "$JSON" | grep -o '"browser_download_url": *"[^"]*linux-x86_64\.tar\.gz"' | head -1 | sed 's/.*"\(https[^"]*\)"/\1/')"
-[ -n "$URL" ] || { echo "The newest release has no Linux build yet." >&2; exit 1; }
+[ -n "$URL" ] || { echo "No release has a Linux build." >&2; exit 1; }
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

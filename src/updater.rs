@@ -56,27 +56,42 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     }
     let api: ApiRelease = req
         .call()
-        .map_err(|e| format!("Could not reach GitHub ({e})"))?
+        .map_err(|e| format!("Không kết nối được GitHub ({e})"))?
         .body_mut()
         .read_json()
-        .map_err(|e| format!("Unexpected answer from GitHub ({e})"))?;
+        .map_err(|e| format!("GitHub trả lời không đúng dạng ({e})"))?;
 
+    offer(api, env!("CARGO_PKG_VERSION"))
+}
+
+/// The release as an offer, if it is newer than `current` and has a file for this platform.
+fn offer(api: ApiRelease, current: &str) -> Result<Option<Release>, String> {
     let version = api.tag_name.trim_start_matches('v').to_string();
     let latest = semver::Version::parse(&version).map_err(|e| e.to_string())?;
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+    let current = semver::Version::parse(current).map_err(|e| e.to_string())?;
     if latest <= current {
         return Ok(None);
     }
-    let asset = api
-        .assets
-        .iter()
-        .find(|a| a.name.starts_with("Flint") && a.name.ends_with(".zip"))
-        .ok_or("The release has no Flint zip")?;
+    let Some(asset) = api.assets.iter().find(|a| is_own_asset(&a.name)) else {
+        // Linux and Windows files are attached later than the Mac one, or not at all: nothing to offer yet.
+        return if CAN_INSTALL { Err("Bản mới không có file Flint cho Mac".into()) } else { Ok(None) };
+    };
     Ok(Some(Release {
         version,
-        notes: api.body,
         asset_url: asset.browser_download_url.clone(),
+        notes: api.body,
     }))
+}
+
+/// Whether a release file is the one this platform takes.
+fn is_own_asset(name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        name.starts_with("Flint-") && name.ends_with(".zip")
+    } else if cfg!(target_os = "windows") {
+        name.ends_with("-windows-x86_64.zip")
+    } else {
+        name.ends_with("-linux-x86_64.tar.gz")
+    }
 }
 
 /// A failed install. `code` is a fixed word safe to send to telemetry; `message` is for the UI only.
@@ -97,9 +112,9 @@ fn fail(code: &'static str, message: impl Into<String>) -> InstallError {
 /// signing identity). GitHub alone is not trusted: a release by anyone else is refused.
 pub fn install(release: &Release) -> Result<(), InstallError> {
     if !CAN_INSTALL {
-        return Err(fail("unsupported", "Automatic install is only for the Mac app. Download the new version from the release page."));
+        return Err(fail("unsupported", "Chỉ bản Mac tự cài được. Hãy tải bản mới ở trang phát hành."));
     }
-    let current = current_app_bundle().ok_or_else(|| fail("not_bundled", "Flint is not running from an .app bundle"))?;
+    let current = current_app_bundle().ok_or_else(|| fail("not_bundled", "Flint không chạy từ một gói .app"))?;
     let requirement = pinned_requirement(&current)?;
 
     let work = std::env::temp_dir().join(format!("flint-update-{}", release.version));
@@ -115,32 +130,32 @@ pub fn install(release: &Release) -> Result<(), InstallError> {
     if let Ok(token) = std::env::var("FLINT_GITHUB_TOKEN") {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
-    let mut body = req.call().map_err(|e| fail("download", format!("Download failed ({e})")))?;
+    let mut body = req.call().map_err(|e| fail("download", format!("Tải về không xong ({e})")))?;
     let bytes = body
         .body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD)
         .read_to_vec()
-        .map_err(|e| fail("download", format!("Download failed ({e})")))?;
+        .map_err(|e| fail("download", format!("Tải về không xong ({e})")))?;
     std::fs::write(&zip, bytes).map_err(|e| fail("download", e.to_string()))?;
 
     // ditto keeps the signature and the executable bit; the zip crate would not.
     run("ditto", &["-x", "-k", path_str(&zip), path_str(&work)]).map_err(|e| fail("extract", e))?;
     let new_app = work.join("Flint.app");
     if !new_app.is_dir() {
-        return Err(fail("extract", "The download has no Flint.app"));
+        return Err(fail("extract", "File tải về không có Flint.app"));
     }
     let id = run_output("plutil", &["-extract", "CFBundleIdentifier", "raw", path_str(&new_app.join("Contents/Info.plist"))])
         .map_err(|e| fail("bundle_id", e))?;
     if id.trim() != BUNDLE_ID {
-        return Err(fail("bundle_id", "The download is not Flint"));
+        return Err(fail("bundle_id", "File tải về không phải Flint"));
     }
     run("codesign", &["--verify", "--deep", "--strict", path_str(&new_app)])
-        .map_err(|e| fail("signature", format!("Signature check failed ({e})")))?;
+        .map_err(|e| fail("signature", format!("Chữ ký không hợp lệ ({e})")))?;
     run("codesign", &["--verify", "--deep", "--strict", &format!("-R={requirement}"), path_str(&new_app)]).map_err(|_| {
         fail(
             "identity",
-            "This update was not signed by the same identity as this copy of Flint. Install it by hand.",
+            "Bản này không cùng chữ ký với Flint đang chạy. Hãy tự cài.",
         )
     })?;
 
@@ -160,7 +175,7 @@ fn pinned_requirement(app: &Path) -> Result<String, InstallError> {
         .find_map(|l| l.split_once("designated => ").map(|(_, r)| r))
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
-        .ok_or_else(|| fail("identity", "This copy of Flint has no signing identity to check updates against"))
+        .ok_or_else(|| fail("identity", "Flint đang chạy không có chữ ký để đối chiếu bản mới"))
 }
 
 /// `Flint.app` that contains the running executable.
@@ -206,6 +221,38 @@ fn run_output(cmd: &str, args: &[&str]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{ApiAsset, ApiRelease, offer};
+
+    fn release(tag: &str, files: &[&str]) -> ApiRelease {
+        let assets = files.iter().map(|n| ApiAsset { name: n.to_string(), browser_download_url: format!("https://example.com/{n}") });
+        ApiRelease { tag_name: tag.into(), body: String::new(), assets: assets.collect() }
+    }
+
+    const ALL: &[&str] = &["flint-1.0.0-linux-x86_64.tar.gz", "flint-1.0.0-windows-x86_64.zip", "Flint-1.0.0.zip"];
+
+    #[test]
+    fn one_point_zero_is_newer_than_every_0_x() {
+        for current in ["0.1.0", "0.2.5", "0.10.0", "0.99.99"] {
+            let found = offer(release("v1.0.0", ALL), current).unwrap();
+            assert_eq!(found.map(|r| r.version).as_deref(), Some("1.0.0"), "from {current}");
+        }
+        for current in ["1.0.0", "1.0.1", "1.10.0"] {
+            assert!(offer(release("v1.0.0", ALL), current).unwrap().is_none(), "from {current}");
+        }
+        assert!(offer(release("v1.10.0", ALL), "1.9.0").unwrap().is_some());
+        assert!(offer(release("v0.2.5", ALL), "1.0.0").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_release_without_this_platforms_file_is_not_offered() {
+        let others: Vec<&str> = ALL.iter().copied().filter(|n| !super::is_own_asset(n)).collect();
+        assert_eq!(others.len(), 2);
+        match offer(release("v1.0.0", &others), "0.2.5") {
+            Ok(found) => assert!(found.is_none() && !super::CAN_INSTALL),
+            Err(_) => assert!(super::CAN_INSTALL),
+        }
+    }
+
     #[test]
     fn bundle_id_is_stable() {
         // Changing this would stop installed copies from accepting the update.

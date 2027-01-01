@@ -3,8 +3,8 @@
 #
 #   irm https://raw.githubusercontent.com/vuhpquang/flint-terminal/main/scripts/install-windows.ps1 | iex
 #
-# It takes the newest release's flint-X.Y.Z-windows-x86_64.zip, checks it against the .sha256 file published
-# with it, and installs it. To remove Flint, run the same command with $env:FLINT_UNINSTALL = '1' first.
+# It takes flint-X.Y.Z-windows-x86_64.zip from the newest release that has one (a version can be out for the Mac
+# first), checks it against the .sha256 file published with it, and installs it. To remove Flint, run the same command with $env:FLINT_UNINSTALL = '1' first.
 $ErrorActionPreference = 'Stop'
 $Repo = 'vuhpquang/flint-terminal'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Flint'
@@ -22,9 +22,11 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
 
 Write-Host 'Looking up the newest Flint release...'
 $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'flint-installer' }
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+# Newest first, so the first match is the newest Windows build.
+$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $headers
+$release = $releases | Where-Object { $_.assets.name -like 'flint-*-windows-x86_64.zip' } | Select-Object -First 1
+if (-not $release) { throw 'No release has a Windows build.' }
 $zipAsset = $release.assets | Where-Object { $_.name -like 'flint-*-windows-x86_64.zip' } | Select-Object -First 1
-if (-not $zipAsset) { throw 'The newest release has no Windows build yet.' }
 $shaAsset = $release.assets | Where-Object { $_.name -eq "$($zipAsset.name).sha256" } | Select-Object -First 1
 if (-not $shaAsset) { throw 'The release has no checksum file for the Windows build.' }
 
