@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0
+
+- Flint is in English everywhere: Settings, the update window, dialogs, menus and messages.
+- Settings is quieter: a row is its title, and the few that need a word more have a small (i).
+- About has the version and build, the state of updates, What's New, Report Issue, and links to the author and the source.
+- The Flint menu on the Mac has About, Check for Updates…, Settings… (⌘,) and Quit (⌘Q). Quit in the menu now asks first, as ⌘Q does.
+- Release notes are laid out as headings and bullets in the update window.
+- Dialogs open above Settings, and Esc closes only the one in front.
+
 ## 1.0.0
 
 - The first full version, for macOS. Linux and Windows follow later; 0.2.5 stays the newest one there.

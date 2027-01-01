@@ -23,23 +23,139 @@ pub fn divider(ui: &mut Ui, pal: &Palette) {
     ui.painter().rect_filled(Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top()), Vec2::new(rect.width() - 14.0, 1.0)), 0.0, pal.border);
 }
 
-/// One row: the label (and a hint) on the left, the control on the right.
-pub fn row(ui: &mut Ui, pal: &Palette, label: &str, hint: Option<&str>, control: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), egui::Layout::left_to_right(Align::Center), |ui| {
-        ui.add_space(14.0);
-        // The text column stops short of the control, so long hints wrap instead of overlapping it.
-        let text_width = (ui.available_width() - 240.0).max(120.0);
+/// One row: the label on the left, the control on the right. `info` is the one sentence the label cannot say
+/// alone; it sits behind a small (i), never under the label.
+pub fn row(ui: &mut Ui, pal: &Palette, label: &str, info: Option<&str>, control: impl FnOnce(&mut Ui)) {
+    row_frame(ui, control, |ui, _| {
+        ui.label(RichText::new(label).size(13.0).color(pal.text));
+        if let Some(text) = info {
+            info_mark(ui, pal, text);
+        }
+    });
+}
+
+/// A row with a second line under the label. Only for data ("Last checked 5 min ago") and for what the user
+/// agrees to, never to explain the row.
+pub fn row_detail(ui: &mut Ui, pal: &Palette, label: RichText, detail: Option<&str>, control: impl FnOnce(&mut Ui)) {
+    row_frame(ui, control, |ui, text_width| {
         ui.vertical(|ui| {
             ui.set_max_width(text_width);
-            ui.label(RichText::new(label).size(13.0).color(pal.text));
-            if let Some(hint) = hint {
-                ui.label(RichText::new(hint).size(12.0).color(pal.muted));
+            ui.label(label.size(13.0));
+            if let Some(detail) = detail {
+                ui.label(RichText::new(detail).size(12.0).color(pal.muted));
             }
         });
+    });
+}
+
+/// The shape both rows share. `text` also gets the width it may use, which stops short of the control.
+fn row_frame(ui: &mut Ui, control: impl FnOnce(&mut Ui), text: impl FnOnce(&mut Ui, f32)) {
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(14.0);
+        let text_width = (ui.available_width() - 240.0).max(120.0);
+        text(ui, text_width);
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(14.0);
             control(ui);
         });
+    });
+}
+
+/// The small (i) after a label. Its sentence shows under the pointer, and while the mark has keyboard focus.
+fn info_mark(ui: &mut Ui, pal: &Palette, text: &str) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    let color = if resp.hovered() || resp.has_focus() { pal.text } else { pal.muted };
+    ui.painter().circle_stroke(rect.center(), 6.5, Stroke::new(1.0_f32, color));
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "i", FontId::proportional(10.0), color);
+    if resp.has_focus() {
+        resp.show_tooltip_text(text);
+    } else {
+        resp.on_hover_text(text);
+    }
+}
+
+/// A row of widgets in the middle of the width. egui lays a row out from the left, so the width the row had in
+/// the last frame says where it starts; the first frame only measures and shows nothing.
+pub fn centered_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with(id);
+    let known: Option<f32> = ui.data(|d| d.get_temp(id));
+    let full = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(((full - known.unwrap_or(0.0)) / 2.0).max(0.0));
+        let width = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if known.is_none() {
+                    ui.set_invisible();
+                }
+                add(ui);
+            })
+            .response
+            .rect
+            .width();
+        if known.is_none_or(|k| (k - width).abs() > 0.5) {
+            ui.data_mut(|d| d.insert_temp(id, width));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// A text that opens something in the browser.
+pub fn link(ui: &mut Ui, pal: &Palette, text: &str) -> Response {
+    ui.add(egui::Link::new(RichText::new(text).size(12.5).color(pal.accent)))
+}
+
+/// One line of release notes.
+#[derive(Debug, PartialEq)]
+pub enum NoteLine {
+    Heading(String),
+    Bullet(String),
+    Text(String),
+}
+
+/// GitHub's release notes (Markdown) as headings, bullets and plain lines. Bold and code marks are dropped.
+pub fn note_lines(notes: &str) -> Vec<NoteLine> {
+    let plain = |s: &str| s.trim().replace("**", "").replace('`', "");
+    notes
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.starts_with('#') {
+                NoteLine::Heading(plain(line.trim_start_matches('#')))
+            } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                NoteLine::Bullet(plain(item))
+            } else {
+                NoteLine::Text(plain(line))
+            }
+        })
+        .collect()
+}
+
+/// Release notes in a dialog, scrolling past `max_height`.
+pub fn notes(ui: &mut Ui, pal: &Palette, notes: &str, max_height: f32) {
+    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for (i, line) in note_lines(notes).into_iter().enumerate() {
+            match line {
+                NoteLine::Heading(text) => {
+                    if i > 0 {
+                        ui.add_space(8.0);
+                    }
+                    ui.label(RichText::new(text).size(13.0).color(pal.text).strong());
+                }
+                NoteLine::Bullet(text) => {
+                    ui.horizontal_top(|ui| {
+                        ui.label(RichText::new("•").size(12.5).color(pal.muted));
+                        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(pal.muted)).wrap());
+                    });
+                }
+                NoteLine::Text(text) => {
+                    ui.label(RichText::new(text).size(12.5).color(pal.muted));
+                }
+            }
+        }
     });
 }
 
@@ -155,11 +271,11 @@ pub fn primary_button(ui: &mut Ui, pal: &Palette, label: &str, enabled: bool) ->
     resp
 }
 
-/// The dim layer behind a dialog. Returns true when it is clicked (the dialog cancels).
+/// The dim layer behind a dialog, over Settings too. Returns true when it is clicked (the dialog cancels).
 pub fn dialog_backdrop(ctx: &egui::Context, id: &str) -> bool {
     let mut clicked = false;
     egui::Area::new(egui::Id::new(id))
-        .order(egui::Order::Middle)
+        .order(egui::Order::Foreground)
         .fixed_pos(Pos2::ZERO)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
@@ -172,7 +288,7 @@ pub fn dialog_backdrop(ctx: &egui::Context, id: &str) -> bool {
 /// The card of a dialog, centred: a title, then whatever `contents` adds. Every dialog uses it.
 pub fn dialog(ctx: &egui::Context, pal: &Palette, id: &str, width: f32, title: &str, contents: impl FnOnce(&mut Ui)) {
     egui::Area::new(egui::Id::new(id))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -264,4 +380,25 @@ pub fn list_item(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> Res
         ui.painter().circle_filled(Pos2::new(rect.right() - 14.0, rect.center().y), 3.5, pal.accent);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoteLine, note_lines};
+
+    #[test]
+    fn release_notes_become_headings_bullets_and_text() {
+        let notes = "For **macOS**.\r\n\r\n## What's new\n- Run `flint`\n* Faster\n\n### Fixes\n";
+        assert_eq!(
+            note_lines(notes),
+            [
+                NoteLine::Text("For macOS.".into()),
+                NoteLine::Heading("What's new".into()),
+                NoteLine::Bullet("Run flint".into()),
+                NoteLine::Bullet("Faster".into()),
+                NoteLine::Heading("Fixes".into()),
+            ]
+        );
+        assert!(note_lines(" \n").is_empty());
+    }
 }

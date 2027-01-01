@@ -37,8 +37,10 @@ Ctrl keys go to the shell as usual.
 ## Updates
 
 Flint checks GitHub Releases for a newer version, 10 seconds after launch and then every 6 hours.
-When one is found, you can install it, remind yourself tomorrow, skip that version, or skip all
-automatic checks. Check for Updates in Settings always looks.
+When one is found, you can install it, be reminded tomorrow, skip that version, or turn automatic checks
+off. Check for Updates, in Settings and in the Mac's Flint menu, always looks.
+
+**Settings → About** has the version, what is new in it, and a button to report an issue.
 
 ## Privacy
 
@@ -102,7 +104,7 @@ Windows shows an "unknown publisher" warning the first time: the build is not co
 
 [MIT](LICENSE). Flint is built on [alacritty_terminal](https://github.com/alacritty/alacritty) (Apache 2.0),
 [egui](https://github.com/emilk/egui) (MIT or Apache 2.0) and other open source work, and ships the JetBrains Mono font
-(SIL OFL 1.1) with the Nerd Fonts icons. Their licences are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which
+(SIL OFL 1.1) with the Nerd Fonts icons. Their licenses are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which
 also comes with the app (`Flint.app/Contents/Resources`).
 
 © 2026–2027 Ha Phung Quang Vu · [vuhpquang.com](https://vuhpquang.com)

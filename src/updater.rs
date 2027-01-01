@@ -44,7 +44,18 @@ struct ApiAsset {
 
 /// The newest release if it is newer than this build, otherwise `None`.
 pub fn check_latest() -> Result<Option<Release>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let api = get_release("latest")?.ok_or("GitHub has no release of Flint. Try again later.")?;
+    offer(api, env!("CARGO_PKG_VERSION"))
+}
+
+/// The release notes of a version, for What's New. `None` when it has no release (a build that is not out yet).
+pub fn release_notes(version: &str) -> Result<Option<String>, String> {
+    Ok(get_release(&format!("tags/v{version}"))?.map(|api| api.body))
+}
+
+/// One release from the GitHub API: `latest` or `tags/vX.Y.Z`. `None` when there is no such release.
+fn get_release(which: &str) -> Result<Option<ApiRelease>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/{which}");
     let mut req = ureq::get(&url)
         .config()
         .timeout_global(Some(Duration::from_secs(15)))
@@ -54,14 +65,16 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     if let Ok(token) = std::env::var("FLINT_GITHUB_TOKEN") {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
-    let api: ApiRelease = req
-        .call()
-        .map_err(|e| format!("Không kết nối được GitHub ({e})"))?
+    let mut answer = match req.call() {
+        Ok(answer) => answer,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => return Err(format!("Couldn't reach GitHub ({e}). Check your connection and try again.")),
+    };
+    answer
         .body_mut()
         .read_json()
-        .map_err(|e| format!("GitHub trả lời không đúng dạng ({e})"))?;
-
-    offer(api, env!("CARGO_PKG_VERSION"))
+        .map(Some)
+        .map_err(|e| format!("Couldn't read GitHub's answer ({e}). Try again later."))
 }
 
 /// The release as an offer, if it is newer than `current` and has a file for this platform.
@@ -74,7 +87,7 @@ fn offer(api: ApiRelease, current: &str) -> Result<Option<Release>, String> {
     }
     let Some(asset) = api.assets.iter().find(|a| is_own_asset(&a.name)) else {
         // Linux and Windows files are attached later than the Mac one, or not at all: nothing to offer yet.
-        return if CAN_INSTALL { Err("Bản mới không có file Flint cho Mac".into()) } else { Ok(None) };
+        return if CAN_INSTALL { Err("The new version has no file for the Mac yet. Try again later.".into()) } else { Ok(None) };
     };
     Ok(Some(Release {
         version,
@@ -112,9 +125,9 @@ fn fail(code: &'static str, message: impl Into<String>) -> InstallError {
 /// signing identity). GitHub alone is not trusted: a release by anyone else is refused.
 pub fn install(release: &Release) -> Result<(), InstallError> {
     if !CAN_INSTALL {
-        return Err(fail("unsupported", "Chỉ bản Mac tự cài được. Hãy tải bản mới ở trang phát hành."));
+        return Err(fail("unsupported", "Only the Mac app can update itself. Download the new version from the release page."));
     }
-    let current = current_app_bundle().ok_or_else(|| fail("not_bundled", "Flint không chạy từ một gói .app"))?;
+    let current = current_app_bundle().ok_or_else(|| fail("not_bundled", "This copy isn't running from Flint.app, so it can't update itself. Download the new version from the release page."))?;
     let requirement = pinned_requirement(&current)?;
 
     let work = std::env::temp_dir().join(format!("flint-update-{}", release.version));
@@ -130,32 +143,33 @@ pub fn install(release: &Release) -> Result<(), InstallError> {
     if let Ok(token) = std::env::var("FLINT_GITHUB_TOKEN") {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
-    let mut body = req.call().map_err(|e| fail("download", format!("Tải về không xong ({e})")))?;
+    let unfinished = |e: ureq::Error| fail("download", format!("The download didn't finish ({e}). Try again."));
+    let mut body = req.call().map_err(unfinished)?;
     let bytes = body
         .body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD)
         .read_to_vec()
-        .map_err(|e| fail("download", format!("Tải về không xong ({e})")))?;
+        .map_err(unfinished)?;
     std::fs::write(&zip, bytes).map_err(|e| fail("download", e.to_string()))?;
 
     // ditto keeps the signature and the executable bit; the zip crate would not.
     run("ditto", &["-x", "-k", path_str(&zip), path_str(&work)]).map_err(|e| fail("extract", e))?;
     let new_app = work.join("Flint.app");
     if !new_app.is_dir() {
-        return Err(fail("extract", "File tải về không có Flint.app"));
+        return Err(fail("extract", "The download has no Flint.app in it, so nothing was installed. Try again later."));
     }
     let id = run_output("plutil", &["-extract", "CFBundleIdentifier", "raw", path_str(&new_app.join("Contents/Info.plist"))])
         .map_err(|e| fail("bundle_id", e))?;
     if id.trim() != BUNDLE_ID {
-        return Err(fail("bundle_id", "File tải về không phải Flint"));
+        return Err(fail("bundle_id", "The download isn't Flint, so nothing was installed."));
     }
     run("codesign", &["--verify", "--deep", "--strict", path_str(&new_app)])
-        .map_err(|e| fail("signature", format!("Chữ ký không hợp lệ ({e})")))?;
+        .map_err(|e| fail("signature", format!("The new version's signature isn't valid, so nothing was installed ({e}).")))?;
     run("codesign", &["--verify", "--deep", "--strict", &format!("-R={requirement}"), path_str(&new_app)]).map_err(|_| {
         fail(
             "identity",
-            "Bản này không cùng chữ ký với Flint đang chạy. Hãy tự cài.",
+            "The new version isn't signed like this copy, so nothing was installed. Check the release page before you install it by hand.",
         )
     })?;
 
@@ -175,7 +189,7 @@ fn pinned_requirement(app: &Path) -> Result<String, InstallError> {
         .find_map(|l| l.split_once("designated => ").map(|(_, r)| r))
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
-        .ok_or_else(|| fail("identity", "Flint đang chạy không có chữ ký để đối chiếu bản mới"))
+        .ok_or_else(|| fail("identity", "This copy has no signature to check the new version against. Download it from the release page."))
 }
 
 /// `Flint.app` that contains the running executable.

@@ -16,6 +16,7 @@ use egui::{
 };
 use serde_json::json;
 
+use crate::about::{self, UpdateLine};
 use crate::keys::{key_bytes, kitty_bytes, meta_letter};
 use crate::layout::{Layout, PaneId, neighbour};
 use crate::pane::{Pane, PaneOpts};
@@ -87,6 +88,22 @@ struct Probe {
 enum UpdateMsg {
     Checked { manual: bool, result: Result<Option<Release>, String> },
     Installed(Result<(), InstallError>),
+    /// The running version's release notes, or `None` when it has no release.
+    Notes(Result<Option<String>, String>),
+}
+
+/// What the checks of this session found.
+enum Latest {
+    Unknown,
+    Current,
+    Newer(Release),
+}
+
+/// The What's New dialog.
+enum WhatsNew {
+    Loading,
+    Notes(String),
+    Failed(String),
 }
 
 /// The title a shell's prompt hook sets before each prompt (see the Settings → Terminal snippet).
@@ -99,6 +116,13 @@ const MAX_PROMPTS: usize = 1000;
 
 /// The shell snippet that sets `PROMPT_MARK` before each prompt, for zsh and bash.
 const PROMPT_SNIPPET: &str = "# zsh (~/.zshrc)\nflint_prompt() { printf '\\033]2;flint:prompt\\007' }\nautoload -Uz add-zsh-hook && add-zsh-hook precmd flint_prompt\n\n# bash (~/.bashrc)\nPROMPT_COMMAND='printf \"\\033]2;flint:prompt\\007\"'\"${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"";
+
+/// What the snippet is for, behind the (i) of its row.
+const SNIPPET_INFO: &str = if cfg!(target_os = "macos") {
+    "Add it to your shell's config, then jump between commands with ⌘↑ and ⌘↓ in new tabs"
+} else {
+    "Add it to your shell's config, then jump between commands with Ctrl+Shift+Up and Down in new tabs"
+};
 
 /// How many closed tabs ⌘⇧T can bring back in one session.
 const CLOSED_TABS_KEPT: usize = 10;
@@ -134,7 +158,10 @@ pub struct FlintApp {
     update_rx: Receiver<UpdateMsg>,
     checking: bool,
     installing: bool,
-    update_status: String,
+    latest: Latest,
+    whats_new: Option<WhatsNew>,
+    /// The app icon as About draws it, loaded the first time.
+    app_icon: Option<egui::TextureHandle>,
     update_error: Option<String>,
     telemetry: Telemetry,
     profile: Profile,
@@ -180,9 +207,9 @@ pub struct FlintApp {
     /// A window opened with ⌘N: it starts with one tab and does not write the session file,
     /// so it never overwrites the tabs of the window that saved it.
     ephemeral: bool,
-    /// Whether the Quit menu item's ⌘Q has been taken over (macOS, once the menu exists).
+    /// Whether the app menu is Flint's own by now (macOS, see `menu::install`).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    quit_key_taken: bool,
+    menu_ready: bool,
     /// A press on a tab row (row, where it started), and whether it has become a drag.
     tab_press: Option<(usize, Pos2)>,
     tab_dragging: bool,
@@ -194,6 +221,7 @@ pub struct FlintApp {
     started_at: Instant,
     test_cleared: bool,
     test_newtab: bool,
+    test_picture: bool,
     rename_buf: String,
     rename_focus: bool,
     last_title: String,
@@ -242,18 +270,21 @@ impl FlintApp {
             update_rx,
             checking: false,
             installing: false,
-            update_status: String::new(),
+            latest: Latest::Unknown,
+            whats_new: None,
+            app_icon: None,
             update_error: None,
             telemetry,
             profile: Profile::from_env(process_start),
             mouse_pane: None,
             applied_dark: None,
             renaming: None,
-            // Testing aid (screenshots): FLINT_SETTINGS_PAGE=terminal|appearance|updates|about opens that page.
+            // Testing aid (screenshots): FLINT_SETTINGS_PAGE=terminal|appearance|updates|privacy|about opens that page.
             settings_page: match std::env::var("FLINT_SETTINGS_PAGE").as_deref() {
                 Ok("terminal") => SettingsPage::Terminal,
                 Ok("appearance") => SettingsPage::Appearance,
                 Ok("updates") => SettingsPage::Updates,
+                Ok("privacy") => SettingsPage::Privacy,
                 Ok("about") => SettingsPage::About,
                 _ => SettingsPage::General,
             },
@@ -276,7 +307,7 @@ impl FlintApp {
             last_bell: None,
             close_confirm: None,
             ephemeral: std::env::args().any(|a| a == "--new-window"),
-            quit_key_taken: false,
+            menu_ready: false,
             tab_press: None,
             tab_dragging: false,
             last_input: Instant::now(),
@@ -285,6 +316,7 @@ impl FlintApp {
             started_at: Instant::now(),
             test_cleared: false,
             test_newtab: false,
+            test_picture: false,
             rename_buf: String::new(),
             rename_focus: false,
             last_title: String::new(),
@@ -306,6 +338,19 @@ impl FlintApp {
         // Testing aid: open Settings at start (used for screenshots).
         app.settings_open = std::env::var_os("FLINT_SHOW_SETTINGS").is_some();
         app.quit_prompt = std::env::var_os("FLINT_SHOW_QUIT").is_some();
+        if std::env::var_os("FLINT_SHOW_WHATS_NEW").is_some() {
+            app.show_whats_new(&cc.egui_ctx);
+        }
+        // An offer with made-up notes; its file does not exist, so nothing can be installed from it.
+        if std::env::var_os("FLINT_SHOW_UPDATE").is_some() {
+            let rel = Release {
+                version: "9.9.9".into(),
+                notes: "## What's new\n- A longer note, to see how a bullet wraps when it does not fit on one line of the dialog.\n- A short one.\n\n## Fixes\n- Another short one.".into(),
+                asset_url: String::new(),
+            };
+            app.offer = Some(rel.clone());
+            app.latest = Latest::Newer(rel);
+        }
         app.font_picker = std::env::var_os("FLINT_SHOW_FONTS").is_some();
         if app.font_picker {
             app.font_db = Some(fonts::load_database());
@@ -694,25 +739,25 @@ impl FlintApp {
         if programs.is_empty() {
             self.close_tab(index, ctx);
         } else {
-            self.close_confirm = Some((CloseRequest::Tab(index), programs.join(", ")));
+            self.close_confirm = Some((CloseRequest::Tab(index), name_list(&programs)));
         }
     }
 
-    /// The confirmation for a close with a running program: Esc or Hủy keeps everything running.
+    /// The confirmation for a close with a running program: Esc or Cancel keeps everything running.
     fn close_confirm_ui(&mut self, ctx: &egui::Context) {
         let Some((request, programs)) = self.close_confirm.clone() else { return };
         let pal = self.pal;
-        let (title, what) = match request {
-            CloseRequest::Pane(_) => ("Đóng pane này?", "pane"),
-            CloseRequest::Tab(_) => ("Đóng tab này?", "tab"),
+        let title = match request {
+            CloseRequest::Pane(_) => "Close this pane?",
+            CloseRequest::Tab(_) => "Close this tab?",
         };
-        // Enter is the primary button (Đóng), Esc and a click outside cancel.
+        // Enter is the primary button (Close), Esc and a click outside cancel.
         let mut confirm = ctx.input(|i| i.key_pressed(Key::Enter));
         let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "close-backdrop");
         widgets::dialog(ctx, &pal, "close-dialog", 340.0, title, |ui| {
-            widgets::dialog_text(ui, &pal, &format!("Đang chạy {programs}. Đóng {what} sẽ dừng chương trình này."));
+            widgets::dialog_text(ui, &pal, &format!("This will stop {programs}."));
             ui.add_space(16.0);
-            let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Hủy", "Đóng", true);
+            let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Cancel", "Close", true);
             cancel |= secondary;
             confirm |= primary;
         });
@@ -837,7 +882,7 @@ impl FlintApp {
                         let looking = visible && ctx.input(|i| i.viewport().focused).unwrap_or(false);
                         if self.settings.notify_done && !looking {
                             let name = tab_index.map(|i| self.tab_label(i).0).unwrap_or_else(|| "Flint".to_string());
-                            crate::util::notify("Lệnh đã chạy xong", &name);
+                            crate::util::notify("Command finished", &name);
                         }
                     }
                 }
@@ -966,7 +1011,6 @@ impl FlintApp {
         }
         self.checking = true;
         if manual {
-            self.update_status = "Checking…".into();
             self.update_error = None;
         }
         let tx = self.update_tx.clone();
@@ -990,20 +1034,15 @@ impl FlintApp {
                             let snoozed = now_secs() < self.settings.snoozed_until;
                             let skipped = self.settings.skipped_version.as_deref() == Some(rel.version.as_str());
                             if manual {
-                                self.update_status = format!("Có Flint {}", rel.version);
-                                self.offer = Some(rel);
+                                self.offer = Some(rel.clone());
                             } else if !snoozed && !skipped && self.settings.check_updates {
-                                self.offer = Some(rel);
+                                self.offer = Some(rel.clone());
                             }
+                            self.latest = Latest::Newer(rel);
                         }
-                        Ok(None) => {
-                            if manual {
-                                self.update_status = format!("Flint {} là bản mới nhất", env!("CARGO_PKG_VERSION"));
-                            }
-                        }
+                        Ok(None) => self.latest = Latest::Current,
                         Err(e) => {
                             if manual {
-                                self.update_status = String::new();
                                 self.update_error = Some(e);
                             }
                         }
@@ -1017,6 +1056,16 @@ impl FlintApp {
                     // Only the fixed code goes to usage data; the message stays on screen.
                     self.telemetry.record(self.settings.share_usage, "update_failed", json!({ "reason": e.code }));
                     self.update_error = Some(e.message);
+                }
+                UpdateMsg::Notes(result) => {
+                    // Closed while it was loading: nothing to show any more.
+                    if self.whats_new.is_some() {
+                        self.whats_new = Some(match result {
+                            Ok(Some(notes)) if !notes.trim().is_empty() => WhatsNew::Notes(notes),
+                            Ok(_) => WhatsNew::Failed(format!("Flint {} has no release notes yet.", env!("CARGO_PKG_VERSION"))),
+                            Err(e) => WhatsNew::Failed(e),
+                        });
+                    }
                 }
             }
         }
@@ -1038,6 +1087,76 @@ impl FlintApp {
             let _ = tx.send(UpdateMsg::Installed(updater::install(&rel)));
             ctx.request_repaint();
         });
+    }
+
+    /// What is known about updates, for About and Settings → Updates.
+    fn update_line(&self) -> UpdateLine {
+        let last = (self.settings.last_checked > 0).then(|| format!("Last checked {}", ago(self.settings.last_checked)));
+        let busy = self.checking || self.installing;
+        let (text, checked) = if self.installing {
+            ("Installing…".to_string(), None)
+        } else if self.checking {
+            ("Checking for updates…".to_string(), None)
+        } else if let Some(error) = &self.update_error {
+            (error.clone(), None)
+        } else {
+            match &self.latest {
+                Latest::Newer(rel) => (format!("Flint {} is available", rel.version), last),
+                Latest::Current => ("Flint is up to date".to_string(), last),
+                Latest::Unknown => (last.unwrap_or_else(|| "Not checked yet".to_string()), None),
+            }
+        };
+        UpdateLine {
+            text,
+            failed: !busy && self.update_error.is_some(),
+            checked,
+            newer: matches!(self.latest, Latest::Newer(_)),
+            busy,
+        }
+    }
+
+    /// The button next to the update line: the offer when a newer version is known, else a check.
+    fn update_clicked(&mut self, check_now: &mut bool) {
+        match &self.latest {
+            Latest::Newer(rel) => self.offer = Some(rel.clone()),
+            _ => *check_now = true,
+        }
+    }
+
+    /// Load the running version's release notes and show them.
+    fn show_whats_new(&mut self, ctx: &egui::Context) {
+        self.feature("whats_new");
+        self.whats_new = Some(WhatsNew::Loading);
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Notes(updater::release_notes(env!("CARGO_PKG_VERSION"))));
+            ctx.request_repaint();
+        });
+    }
+
+    /// An item of the Mac app menu.
+    #[cfg(target_os = "macos")]
+    fn menu_command(&mut self, command: crate::menu::Command, ctx: &egui::Context) {
+        use crate::menu::Command;
+        match command {
+            Command::About => {
+                self.settings_page = SettingsPage::About;
+                self.settings_open = true;
+            }
+            Command::CheckForUpdates => {
+                // The page says how it went; a newer version also opens its offer.
+                self.settings_page = SettingsPage::Updates;
+                self.settings_open = true;
+                self.feature("check_updates");
+                self.start_check(ctx, true);
+            }
+            Command::Settings => {
+                self.settings_open = true;
+                self.feature("settings");
+            }
+            Command::Quit => self.quit_prompt = true,
+        }
     }
 
     // Input
@@ -1555,7 +1674,7 @@ impl FlintApp {
         for (id, rect) in &rects {
             let is_focused = *id == focused;
             if zoomed && is_focused {
-                painter.text(rect.right_top() + Vec2::new(-10.0, 8.0), egui::Align2::RIGHT_TOP, "Phóng to · ⌘⇧↵", FontId::proportional(11.0), pal.muted);
+                painter.text(rect.right_top() + Vec2::new(-10.0, 8.0), egui::Align2::RIGHT_TOP, "Zoomed · ⌘⇧↵", FontId::proportional(11.0), pal.muted);
             }
             let card_bg = if is_focused { pal.pane_active } else { pal.pane_inactive };
             painter.rect_filled(*rect, CARD_RADIUS, card_bg);
@@ -1578,7 +1697,7 @@ impl FlintApp {
                     painter.text(
                         rect.left_bottom() + Vec2::new(14.0, -12.0),
                         egui::Align2::LEFT_BOTTOM,
-                        if cfg!(target_os = "macos") { "Lệnh đã kết thúc. ⌘W đóng khung này." } else { "Lệnh đã kết thúc. Ctrl+Shift+W đóng khung này." },
+                        if cfg!(target_os = "macos") { "Process ended · ⌘W closes the pane" } else { "Process ended · Ctrl+Shift+W closes the pane" },
                         FontId::proportional(12.0),
                         pal.muted,
                     );
@@ -1808,7 +1927,7 @@ impl FlintApp {
                                 ui.add_space(18.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(14.0);
-                                    ui.label(RichText::new("CÀI ĐẶT").size(11.0).color(pal.muted));
+                                    ui.label(RichText::new("SETTINGS").size(11.0).color(pal.muted));
                                 });
                                 ui.add_space(8.0);
                                 for page in SettingsPage::ALL {
@@ -1832,7 +1951,7 @@ impl FlintApp {
                                     ui.label(RichText::new(self.settings_page.title()).size(20.0).color(pal.text).strong());
                                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                         ui.add_space(16.0);
-                                        if widgets::button(ui, &pal, "Đóng", true).clicked() {
+                                        if widgets::button(ui, &pal, "Close", true).clicked() {
                                             close = true;
                                         }
                                     });
@@ -1890,7 +2009,7 @@ impl FlintApp {
                     self.settings.font_family.clone()
                 };
                 widgets::card(ui, pal, |ui| {
-                    widgets::row(ui, pal, "Font", Some("Font đơn cách đang cài trên máy này"), |ui| {
+                    widgets::row(ui, pal, "Font", None, |ui| {
                         if widgets::button(ui, pal, &format!("{current}  ▾"), true).clicked() {
                             self.font_picker = !self.font_picker;
                             if self.font_picker && self.font_db.is_none() {
@@ -1910,7 +2029,7 @@ impl FlintApp {
                     });
                     ui.add_space(10.0);
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Cỡ chữ", None, |ui| {
+                    widgets::row(ui, pal, "Font size", None, |ui| {
                         // Right to left: "+" sits at the far edge, then the value, then "−".
                         if widgets::button(ui, pal, "+", self.settings.font_size < 20.0).clicked() {
                             self.settings.font_size = (self.settings.font_size + 1.0).min(20.0);
@@ -1947,21 +2066,21 @@ impl FlintApp {
                 }
             }
             SettingsPage::Appearance => {
-                section_label(ui, pal, "GIAO DIỆN");
+                section_label(ui, pal, "APPEARANCE");
                 widgets::card(ui, pal, |ui| {
-                    widgets::row(ui, pal, "Chế độ", Some("Theo hệ thống, hoặc chọn sáng hay tối"), |ui| {
+                    widgets::row(ui, pal, "Theme", None, |ui| {
                         *changed |= widgets::segmented(
                             ui,
                             pal,
                             &mut self.settings.theme,
-                            &[(ThemeMode::System, "Hệ thống"), (ThemeMode::Light, "Sáng"), (ThemeMode::Dark, "Tối")],
+                            &[(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")],
                         );
                     });
                 });
-                section_label(ui, pal, "MÀU TERMINAL");
+                section_label(ui, pal, "TERMINAL COLORS");
                 widgets::card(ui, pal, |ui| {
                     let custom = self.settings.term_colors.is_some();
-                    widgets::row(ui, pal, "Màu tùy chỉnh", Some("Áp dụng cho cả sáng và tối; khung cửa sổ giữ màu của giao diện"), |ui| {
+                    widgets::row(ui, pal, "Custom colors", Some("The same colors are used in light and dark"), |ui| {
                         if widgets::toggle(ui, pal, &mut { custom }).clicked() {
                             *changed = true;
                             self.settings.term_colors = if custom {
@@ -1977,12 +2096,12 @@ impl FlintApp {
                     });
                     if let Some(colors) = self.settings.term_colors.as_mut() {
                         widgets::divider(ui, pal);
-                        widgets::row(ui, pal, "Chữ và nền", None, |ui| {
+                        widgets::row(ui, pal, "Text and background", None, |ui| {
                             *changed |= hex_button(ui, &mut colors.fg);
                             *changed |= hex_button(ui, &mut colors.bg);
                         });
                         widgets::divider(ui, pal);
-                        widgets::row(ui, pal, "16 màu ANSI", None, |ui| {
+                        widgets::row(ui, pal, "ANSI colors", None, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 for hex in colors.ansi.iter_mut() {
                                     *changed |= hex_button(ui, hex);
@@ -1990,8 +2109,8 @@ impl FlintApp {
                             });
                         });
                         widgets::divider(ui, pal);
-                        widgets::row(ui, pal, "Về mặc định", None, |ui| {
-                            if ui.button("Khôi phục").clicked() {
+                        widgets::row(ui, pal, "Default colors", None, |ui| {
+                            if widgets::button(ui, pal, "Restore", true).clicked() {
                                 self.settings.term_colors = None;
                                 *changed = true;
                             }
@@ -2003,118 +2122,111 @@ impl FlintApp {
             SettingsPage::Terminal => {
                 section_label(ui, pal, "TERMINAL");
                 widgets::card(ui, pal, |ui| {
-                    widgets::row(ui, pal, "Lịch sử cuộn", Some("Áp dụng cho tab mới"), |ui| {
+                    widgets::row(ui, pal, "Scrollback", Some("Applies to new tabs"), |ui| {
                         *changed |= ui
-                            .add(egui::DragValue::new(&mut self.settings.scrollback).range(1000..=20000).speed(100).suffix(" dòng"))
+                            .add(egui::DragValue::new(&mut self.settings.scrollback).range(1000..=20000).speed(100).suffix(" lines"))
                             .changed();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Kiểu con trỏ", None, |ui| {
+                    widgets::row(ui, pal, "Cursor", None, |ui| {
                         *changed |= widgets::segmented(
                             ui,
                             pal,
                             &mut self.settings.cursor,
-                            &[(CursorChoice::Block, "Khối"), (CursorChoice::Beam, "Vạch"), (CursorChoice::Underline, "Gạch")],
+                            &[(CursorChoice::Block, "Block"), (CursorChoice::Beam, "Bar"), (CursorChoice::Underline, "Underline")],
                         );
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Sao chép khi chọn", Some("Chọn bằng chuột là chép luôn vào clipboard"), |ui| {
+                    widgets::row(ui, pal, "Copy on select", None, |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.copy_on_select).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Nhấp nháy con trỏ", Some("Tắt thì con trỏ luôn hiện"), |ui| {
+                    widgets::row(ui, pal, "Blinking cursor", None, |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.cursor_blink).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Option như Meta", Some("Option + chữ gửi ESC + chữ, để Alt+b / Alt+f đi lùi/tiến theo từ"), |ui| {
+                    widgets::row(ui, pal, "Option as Meta", Some("Option+B and Option+F move by word in the shell"), |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.option_as_meta).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Chuột giữa để dán", Some("Bấm nút giữa chuột để dán clipboard"), |ui| {
+                    widgets::row(ui, pal, "Paste with middle click", None, |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.middle_click_paste).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Âm thanh khi có chuông", Some("Tối đa một tiếng mỗi giây"), |ui| {
+                    widgets::row(ui, pal, "Bell sound", None, |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.bell_sound).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Mở file bằng", Some("Lệnh cho link file:dòng. {file} và {line} được thay. Để trống: trình soạn thảo mặc định"), |ui| {
+                    widgets::row(ui, pal, "Open files with", Some("Runs for file:line links; leave it empty for the default text editor"), |ui| {
                         *changed |= ui
                             .add(egui::TextEdit::singleline(&mut self.settings.editor).desired_width(200.0).hint_text("code -g {file}:{line}"))
                             .changed();
                     });
+                    // Only macOS has it, so the row is only there.
+                    if cfg!(target_os = "macos") {
+                        widgets::divider(ui, pal);
+                        widgets::row(ui, pal, "Secure keyboard entry", Some("Other apps can't read what you type in Flint"), |ui| {
+                            if widgets::toggle(ui, pal, &mut self.settings.secure_input).clicked() {
+                                *changed = true;
+                                crate::util::set_secure_input(self.settings.secure_input);
+                            }
+                        });
+                    }
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Khóa bàn phím", Some("Chặn app khác đọc phím khi bạn gõ trong Flint (macOS)"), |ui| {
-                        if widgets::toggle(ui, pal, &mut self.settings.secure_input).clicked() {
-                            *changed = true;
-                            crate::util::set_secure_input(self.settings.secure_input);
-                        }
-                    });
-                    widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Báo khi lệnh dài chạy xong", Some("Khi lệnh chạy quá 10 giây và tab đó không được xem"), |ui| {
+                    widgets::row(ui, pal, "Notify when a long command finishes", Some("After 10 seconds or more, while you are elsewhere; needs the shell snippet below"), |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.notify_done).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Shell", Some("Để trống để dùng shell đăng nhập"), |ui| {
+                    widgets::row(ui, pal, "Shell", None, |ui| {
                         *changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.settings.shell).desired_width(180.0).hint_text("/bin/zsh"))
+                            .add(egui::TextEdit::singleline(&mut self.settings.shell).desired_width(180.0).hint_text("Login shell"))
                             .changed();
                     });
                 });
-                section_label(ui, pal, "NHẢY GIỮA LỆNH");
+                section_label(ui, pal, "JUMP BETWEEN COMMANDS");
                 widgets::card(ui, pal, |ui| {
-                    ui.label("⌘↑ và ⌘↓ nhảy tới lệnh trước và sau. Thêm đoạn này vào cấu hình shell, rồi mở shell mới:");
-                    ui.add(egui::Label::new(egui::RichText::new(PROMPT_SNIPPET).monospace()).wrap());
-                    if ui.button("Sao chép").clicked() {
-                        ui.ctx().copy_text(PROMPT_SNIPPET.to_string());
-                    }
-                });
-            }
-            SettingsPage::Updates => {
-                section_label(ui, pal, "CẬP NHẬT");
-                widgets::card(ui, pal, |ui| {
-                    widgets::row(ui, pal, "Tự kiểm tra khi mở", Some("10 giây sau khi mở, rồi mỗi 6 giờ"), |ui| {
-                        let mut auto = self.settings.check_updates;
-                        if widgets::toggle(ui, pal, &mut auto).clicked() {
-                            self.settings.check_updates = auto;
-                            *changed = true;
+                    widgets::row(ui, pal, "Shell snippet", Some(SNIPPET_INFO), |ui| {
+                        if widgets::button(ui, pal, "Copy", true).clicked() {
+                            ui.ctx().copy_text(PROMPT_SNIPPET.to_string());
                         }
                     });
                     widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Kiểm tra ngay", None, |ui| {
-                        let label = if self.checking { "Đang kiểm tra…" } else { "Kiểm tra" };
-                        if widgets::button(ui, pal, label, !self.checking).clicked() {
-                            *check_now = true;
-                        }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.set_max_width(ui.available_width() - 14.0);
+                        ui.add(egui::Label::new(RichText::new(PROMPT_SNIPPET).monospace()).wrap());
                     });
-                    if !self.update_status.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(RichText::new(&self.update_status).color(pal.muted).size(12.0));
-                        });
-                    }
-                    if let Some(err) = &self.update_error {
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(RichText::new(err).color(pal.attention).size(12.0));
-                        });
-                    }
-                    if self.settings.last_checked > 0 {
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(RichText::new(format!("Lần kiểm tra cuối: {}", ago(self.settings.last_checked))).color(pal.muted).size(12.0));
-                        });
-                    }
+                    ui.add_space(8.0);
                 });
             }
-            SettingsPage::Privacy => {
-                section_label(ui, pal, "QUYỀN RIÊNG TƯ");
+            SettingsPage::Updates => {
+                section_label(ui, pal, "UPDATES");
+                let update = self.update_line();
+                let mut clicked = false;
                 widgets::card(ui, pal, |ui| {
-                    widgets::row(
+                    widgets::row(ui, pal, "Check for updates automatically", None, |ui| {
+                        *changed |= widgets::toggle(ui, pal, &mut self.settings.check_updates).clicked();
+                    });
+                    widgets::divider(ui, pal);
+                    let color = if update.failed { pal.attention } else { pal.text };
+                    widgets::row_detail(ui, pal, RichText::new(&update.text).color(color), update.checked.as_deref(), |ui| {
+                        clicked = about::update_button(ui, pal, &update);
+                    });
+                });
+                if clicked {
+                    self.update_clicked(check_now);
+                }
+            }
+            SettingsPage::Privacy => {
+                section_label(ui, pal, "PRIVACY");
+                widgets::card(ui, pal, |ui| {
+                    // What is shared is written out: the user agrees to it here.
+                    widgets::row_detail(
                         ui,
                         pal,
-                        "Gửi dữ liệu sử dụng ẩn danh",
-                        Some("Lần mở app, cập nhật và tính năng bạn dùng. Không bao giờ gồm lệnh, thư mục hay nội dung terminal."),
+                        RichText::new("Share anonymous usage data").color(pal.text),
+                        Some("Launches, updates and the features you use. Never commands, folders or terminal output."),
                         |ui| {
                             *changed |= widgets::toggle(ui, pal, &mut self.settings.share_usage).clicked();
                         },
@@ -2122,19 +2234,15 @@ impl FlintApp {
                 });
             }
             SettingsPage::About => {
-                section_label(ui, pal, "GIỚI THIỆU");
-                widgets::card(ui, pal, |ui| {
-                    widgets::row(ui, pal, "Flint", Some(&format!("Phiên bản {}", env!("CARGO_PKG_VERSION"))), |_| {});
-                    widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Tác giả", Some("Ha Phung Quang Vu · vuhpquang.com"), |_| {});
-                    widgets::divider(ui, pal);
-                    widgets::row(ui, pal, "Mã nguồn", Some("github.com/vuhpquang/flint-terminal"), |_| {});
-                });
-                ui.add_space(10.0);
-                ui.label(RichText::new("© 2026–2027 Ha Phung Quang Vu").size(11.0).color(pal.muted));
+                let icon = self.app_icon.get_or_insert_with(|| load_icon(ctx)).clone();
+                match about::page(ui, pal, &icon, &self.update_line()) {
+                    Some(about::Action::Update) => self.update_clicked(check_now),
+                    Some(about::Action::WhatsNew) => self.show_whats_new(ctx),
+                    Some(about::Action::Open(url)) => crate::util::open_url(url),
+                    None => {}
+                }
             }
         }
-        let _ = ctx;
     }
 
     /// Files dropped on the window are typed into the focused terminal as their paths.
@@ -2178,7 +2286,7 @@ impl FlintApp {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let edit = ui.add(egui::TextEdit::singleline(&mut query).desired_width(200.0).hint_text("Tìm trong terminal"));
+                            let edit = ui.add(egui::TextEdit::singleline(&mut query).desired_width(200.0).hint_text("Find in terminal"));
                             if focus {
                                 edit.request_focus();
                                 focus = false;
@@ -2256,24 +2364,31 @@ impl FlintApp {
         self.quit_prompt
             || self.close_confirm.is_some()
             || self.offer.is_some()
+            || self.whats_new.is_some()
             || self.pane_menu.is_some()
             || self.tab_menu.is_some()
             || self.settings_open
     }
 
-    /// The confirmation before the last tab closes, which closes Flint.
+    /// The confirmation before Flint quits: ⌘Q, the window's close button, or closing the last tab.
     fn quit_dialog_ui(&mut self, ctx: &egui::Context) {
         if !self.quit_prompt {
             return;
         }
         let pal = self.pal;
-        // Enter is the primary button (Đóng Flint), Esc and a click outside cancel.
+        // Enter is the primary button (Quit), Esc and a click outside cancel.
         let mut confirm = ctx.input(|i| i.key_pressed(Key::Enter));
         let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "quit-backdrop");
-        widgets::dialog(ctx, &pal, "quit-dialog", 340.0, "Đóng Flint?", |ui| {
-            widgets::dialog_text(ui, &pal, "Đây là tab cuối cùng. Flint sẽ đóng, và lần mở sau sẽ khôi phục các tab này.");
+        widgets::dialog(ctx, &pal, "quit-dialog", 340.0, "Quit Flint?", |ui| {
+            // A ⌘N window does not save its tabs, so it does not promise them.
+            let text = if self.ephemeral {
+                "Programs still running in this window will stop."
+            } else {
+                "Programs still running will stop. Your tabs come back the next time you open Flint."
+            };
+            widgets::dialog_text(ui, &pal, text);
             ui.add_space(16.0);
-            let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Hủy", "Đóng Flint", true);
+            let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Cancel", "Quit", true);
             cancel |= secondary;
             confirm |= primary;
         });
@@ -2401,22 +2516,22 @@ impl FlintApp {
                     .inner_margin(egui::Margin::symmetric(4, 6))
                     .show(ui, |ui| {
                         ui.set_width(180.0);
-                        if widgets::menu_item(ui, &pal, "Đổi tên", false).clicked() {
+                        if widgets::menu_item(ui, &pal, "Rename Tab", false).clicked() {
                             action = Some(MenuAction::Rename);
                         }
-                        if widgets::menu_item(ui, &pal, "Chia sang phải", false).clicked() {
+                        if widgets::menu_item(ui, &pal, "Split Right", false).clicked() {
                             action = Some(MenuAction::Split(true));
                         }
-                        if widgets::menu_item(ui, &pal, "Chia xuống dưới", false).clicked() {
+                        if widgets::menu_item(ui, &pal, "Split Down", false).clicked() {
                             action = Some(MenuAction::Split(false));
                         }
                         let broadcasting = self.tabs[index].broadcast;
-                        let broadcast_label = if broadcasting { "Tắt gửi lệnh tới mọi pane" } else { "Gửi lệnh tới mọi pane" };
+                        let broadcast_label = if broadcasting { "Stop Typing in All Panes" } else { "Type in All Panes" };
                         if widgets::menu_item(ui, &pal, broadcast_label, false).clicked() {
                             action = Some(MenuAction::Broadcast);
                         }
                         ui.add_space(4.0);
-                        if widgets::menu_item(ui, &pal, "Đóng tab", true).clicked() {
+                        if widgets::menu_item(ui, &pal, "Close Tab", true).clicked() {
                             action = Some(MenuAction::Close);
                         }
                     });
@@ -2449,19 +2564,19 @@ impl FlintApp {
         let installing = self.installing;
         let error = self.update_error.clone();
         let can_install = updater::CAN_INSTALL;
-        // Enter installs (or opens the release page); Esc and a click outside remind tomorrow.
-        let mut install = !installing && ctx.input(|i| i.key_pressed(Key::Enter));
-        let mut remind = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "update-backdrop");
+        // Enter installs (or opens the release page); Esc and a click outside remind tomorrow. The keys are
+        // used up here, so Settings behind the dialog does not act on them too.
+        let (enter, esc) = dialog_keys(ctx);
+        let mut install = !installing && enter;
+        let mut remind = esc || widgets::dialog_backdrop(ctx, "update-backdrop");
         let mut skip_version = false;
         let mut skip_all = false;
-        let title = format!("Flint {} đã có bản mới", rel.version);
+        let title = format!("Flint {} is available", rel.version);
         widgets::dialog(ctx, &pal, "update-dialog", 380.0, &title, |ui| {
-            widgets::dialog_text(ui, &pal, &format!("Bạn đang dùng {}. Cài bản mới ngay bây giờ?", env!("CARGO_PKG_VERSION")));
+            widgets::dialog_text(ui, &pal, &format!("You have {}.", env!("CARGO_PKG_VERSION")));
             if !rel.notes.trim().is_empty() {
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                    ui.label(RichText::new(rel.notes.trim()).color(pal.muted).size(12.0));
-                });
+                widgets::notes(ui, &pal, &rel.notes, 160.0);
             }
             if let Some(err) = &error {
                 ui.add_space(6.0);
@@ -2469,13 +2584,13 @@ impl FlintApp {
             }
             ui.add_space(16.0);
             let primary = if !can_install {
-                "Mở trang phát hành"
+                "Open Release Page"
             } else if installing {
-                "Đang cài đặt…"
+                "Installing…"
             } else {
-                "Cài đặt"
+                "Install Update"
             };
-            let (secondary, clicked) = widgets::dialog_actions(ui, &pal, "Nhắc lại ngày mai", primary, !installing);
+            let (secondary, clicked) = widgets::dialog_actions(ui, &pal, "Remind Me Tomorrow", primary, !installing);
             remind |= secondary;
             if clicked {
                 if can_install {
@@ -2487,12 +2602,10 @@ impl FlintApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let link = |text: &str| egui::Button::new(RichText::new(text).size(12.0).color(pal.muted)).frame(false);
-                skip_version = ui.add(link("Bỏ qua bản này")).clicked();
+                skip_version = ui.add(link("Skip This Version")).clicked();
                 ui.add_space(12.0);
-                skip_all = ui.add(link("Tắt kiểm tra tự động")).clicked();
+                skip_all = ui.add(link("Turn Off Automatic Checks")).clicked();
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new("Tắt kiểm tra tự động không ảnh hưởng đến Kiểm tra cập nhật thủ công.").color(pal.muted).size(11.0));
         });
         if install {
             self.install_offer(ctx);
@@ -2510,6 +2623,79 @@ impl FlintApp {
             self.settings.save();
         }
     }
+
+    /// What's New: the release notes of the running version. Enter, Esc and a click outside close it.
+    fn whats_new_ui(&mut self, ctx: &egui::Context) {
+        let Some(state) = &self.whats_new else { return };
+        let pal = self.pal;
+        let (enter, esc) = dialog_keys(ctx);
+        let mut close = enter || esc || widgets::dialog_backdrop(ctx, "whats-new-backdrop");
+        let title = format!("What's New in Flint {}", env!("CARGO_PKG_VERSION"));
+        widgets::dialog(ctx, &pal, "whats-new-dialog", 420.0, &title, |ui| {
+            match state {
+                WhatsNew::Loading => widgets::dialog_text(ui, &pal, "Loading…"),
+                WhatsNew::Failed(text) => widgets::dialog_text(ui, &pal, text),
+                WhatsNew::Notes(notes) => widgets::notes(ui, &pal, notes, 300.0),
+            }
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                close |= widgets::primary_button(ui, &pal, "Close", true).clicked();
+            });
+        });
+        if close {
+            self.whats_new = None;
+        }
+    }
+
+    /// Testing aid: FLINT_SNAPSHOT=file.png saves what the window shows after 4 s and quits (`main.rs` keeps
+    /// that window off screen and Flint in the background).
+    fn take_picture(&mut self, ctx: &egui::Context) {
+        let Some(path) = std::env::var_os("FLINT_SNAPSHOT") else { return };
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(shot) = shot {
+            let rgba: Vec<u8> = shot.pixels.iter().flat_map(|c| c.to_array()).collect();
+            let (w, h) = (shot.size[0] as u32, shot.size[1] as u32);
+            if let Err(e) = image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8) {
+                eprintln!("flint: could not save the picture: {e}");
+            }
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if !self.test_picture && self.started_at.elapsed() > Duration::from_secs(4) {
+            self.test_picture = true;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+    }
+}
+
+/// Whether Enter and Esc were pressed, for a dialog over Settings. Takes both keys out of this frame.
+fn dialog_keys(ctx: &egui::Context) -> (bool, bool) {
+    ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)))
+}
+
+/// The app icon as a texture. Mipmaps keep it smooth at About's size, well under its 256 pixels.
+fn load_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    ctx.load_texture("app-icon", egui::ColorImage::from_rgba_unmultiplied([256, 256], crate::ICON_RGBA), options)
+}
+
+/// Names in a sentence: "vim", "vim and node", "vim, node and make". A name that repeats counts once.
+fn name_list(names: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for name in names {
+        if !unique.contains(&name.as_str()) {
+            unique.push(name);
+        }
+    }
+    match unique.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 fn ago(ts: i64) -> String {
@@ -2518,6 +2704,7 @@ fn ago(ts: i64) -> String {
         0..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", d / 60),
         3600..=86_399 => format!("{} h ago", d / 3600),
+        86_400..=172_799 => "yesterday".into(),
         _ => format!("{} days ago", d / 86_400),
     }
 }
@@ -2598,8 +2785,13 @@ impl eframe::App for FlintApp {
             self.quit_prompt = true;
         }
         #[cfg(target_os = "macos")]
-        if !self.quit_key_taken {
-            self.quit_key_taken = take_quit_key_from_menu();
+        {
+            if !self.menu_ready {
+                self.menu_ready = crate::menu::install(ctx);
+            }
+            if let Some(command) = crate::menu::take() {
+                self.menu_command(command, ctx);
+            }
         }
         self.dropped_files(ctx);
         // The cursor blinks; wake up for the next phase.
@@ -2609,8 +2801,12 @@ impl eframe::App for FlintApp {
         self.quit_dialog_ui(ctx);
         self.close_confirm_ui(ctx);
         self.pane_menu_ui(ctx);
-        self.settings_ui(ctx);
+        // Before Settings: a key for these dialogs must not reach it, and the press that opens one from
+        // Settings must not answer it in the same frame.
         self.update_offer_ui(ctx);
+        self.whats_new_ui(ctx);
+        self.settings_ui(ctx);
+        self.take_picture(ctx);
 
         // The window title only changes when the tab does, not every frame.
         if !self.tabs.is_empty() {
@@ -2707,12 +2903,12 @@ impl SettingsPage {
 
     fn title(self) -> &'static str {
         match self {
-            SettingsPage::General => "Chung",
-            SettingsPage::Appearance => "Giao diện",
+            SettingsPage::General => "General",
+            SettingsPage::Appearance => "Appearance",
             SettingsPage::Terminal => "Terminal",
-            SettingsPage::Updates => "Cập nhật",
-            SettingsPage::Privacy => "Quyền riêng tư",
-            SettingsPage::About => "Giới thiệu",
+            SettingsPage::Updates => "Updates",
+            SettingsPage::Privacy => "Privacy",
+            SettingsPage::About => "About",
         }
     }
 }
@@ -2895,33 +3091,6 @@ fn shell_quote(path: &str) -> Option<String> {
     }
 }
 
-/// On macOS the app menu's Quit carries ⌘Q, which terminates without asking. Removing that key
-/// equivalent sends ⌘Q to the window instead, where Flint asks first. Returns true when done.
-#[cfg(target_os = "macos")]
-fn take_quit_key_from_menu() -> bool {
-    use objc2_app_kit::NSApplication;
-    use objc2_foundation::MainThreadMarker;
-    use objc2_foundation::NSString;
-    let Some(mtm) = MainThreadMarker::new() else { return false };
-    // SAFETY: we hold the main-thread marker, and only read and change the app's own menu items.
-    unsafe {
-    let app = NSApplication::sharedApplication(mtm);
-    let Some(menu) = app.mainMenu() else { return false };
-    let mut found = false;
-    for item in menu.itemArray().iter() {
-        if let Some(sub) = item.submenu() {
-            for sub_item in sub.itemArray().iter() {
-                if sub_item.keyEquivalent().to_string() == "q" {
-                    sub_item.setKeyEquivalent(&NSString::from_str(""));
-                    found = true;
-                }
-            }
-        }
-    }
-    found
-    }
-}
-
 /// The home folder, the default folder of a new tab.
 fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
@@ -2981,5 +3150,30 @@ mod link_tests {
         assert!(file_link("-rf.rs", Some(&dir)).is_none(), "never an option");
         assert!(file_link("main.rs:1", None).is_none(), "relative needs a folder");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::{ago, name_list};
+    use crate::util::now_secs;
+
+    #[test]
+    fn running_programs_read_as_a_sentence() {
+        let list = |names: &[&str]| name_list(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(list(&["vim"]), "vim");
+        assert_eq!(list(&["vim", "node"]), "vim and node");
+        assert_eq!(list(&["vim", "node", "vim", "make"]), "vim, node and make");
+        assert_eq!(list(&[]), "");
+    }
+
+    #[test]
+    fn times_ago_are_in_words() {
+        let now = now_secs();
+        assert_eq!(ago(now), "just now");
+        assert_eq!(ago(now - 5 * 60), "5 min ago");
+        assert_eq!(ago(now - 3 * 3600), "3 h ago");
+        assert_eq!(ago(now - 86_400), "yesterday");
+        assert_eq!(ago(now - 3 * 86_400), "3 days ago");
     }
 }

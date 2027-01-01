@@ -9,13 +9,18 @@ Decisions: `docs/` is not used yet. The UI was settled on a Claude artifact (hub
 Features deliberately left out of v0.1: workspaces, pinned tabs, tab search, SuperNode, Process
 Monitor, Agent Monitor. Do not add them without the owner asking.
 
+**English only** (owner, 2027-01-01): every text of the app, the installers, the scripts and the docs; no other languages and no language setting (`src/english.rs` fails on a Vietnamese letter).
+
 ## Stack
 Rust 2024, `eframe`/`egui` 0.33 (UI, one GPU-backed window), `alacritty_terminal` 0.25 (VT parser and
 grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 
 ## Commands
 - `cargo run` — run the debug build.
-- `cargo test` — unit tests (layout, keys, time, git branch, bundle id).
+- `cargo test` — unit tests (layout, keys, time, git branch, bundle id, English only).
+- Pictures without a window over anyone's work: `FLINT_SNAPSHOT=out.png FLINT_CONFIG_DIR=<empty folder> FLINT_NO_TELEMETRY=1
+  target/debug/flint` saves the window after 4 s and quits. Add `FLINT_SHOW_SETTINGS=1 FLINT_SETTINGS_PAGE=about`, `FLINT_SHOW_UPDATE=1`,
+  `FLINT_SHOW_WHATS_NEW=1`, `FLINT_SHOW_QUIT=1`; light or dark is `{"theme":"dark"}` in that folder's `settings.json`.
 - `scripts/bundle.sh X.Y.Z` — release build wrapped in `dist/Flint.app`, signed with the stable
   `Flint Self-Signed` identity (create it once: `~/.config/flint-signing/`, see Gotchas).
 - Preview (owner's copy, nothing released): `DRY_RUN=1 INSTALL=1 scripts/release.sh X.Y.Z notes.md`.
@@ -29,6 +34,9 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 ## Layout
 - `src/main.rs` — window setup.
 - `src/app.rs` — `FlintApp`: tabs, shortcuts, sidebar, settings window, update offer, usage events.
+- `src/about.rs` — the About page and the update button it shares with Settings → Updates. Copyright years are here and in `scripts/Info.plist.in`.
+- `src/menu.rs` — the Mac app menu (About, Check for Updates…, Settings…, Quit), changed from winit's default one.
+- `src/widgets.rs` — Flint's own controls. `row` takes a title and at most one sentence behind an (i); `row_detail` has a second line, for data only.
 - `src/pane.rs` — one terminal: shell on a PTY, events forwarded to the UI thread.
 - `src/layout.rs` — split tree of a tab (pure, unit-tested).
 - `src/render.rs` — paints the cell grid; text in runs of same-style cells.
@@ -44,7 +52,7 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - The tab sidebar's red dot comes from the terminal Bell and from a process that ended while its tab
   was not in front. Nothing else.
 - Update prompts: a background check respects "Remind Me Tomorrow" (24 h), "Skip This Version" and
-  "Skip All Updates" (which turns automatic checks off). A manual "Check for Updates" always shows
+  "Turn Off Automatic Checks". A manual "Check for Updates" always shows
   the newest release, even a skipped one.
 - Usage data: `Settings.share_usage` gates every event. Never put a path, a command, a file name or
   terminal output in an event. The source `flint-terminal` must exist in `projects/pulse/src/sources.ts`
