@@ -222,6 +222,8 @@ pub struct FlintApp {
     test_cleared: bool,
     test_newtab: bool,
     test_picture: bool,
+    test_typed: usize,
+    test_clicked: usize,
     test_dialogs: bool,
     rename_buf: String,
     rename_focus: bool,
@@ -318,6 +320,8 @@ impl FlintApp {
             test_cleared: false,
             test_newtab: false,
             test_picture: false,
+            test_typed: 0,
+            test_clicked: 0,
             test_dialogs: false,
             rename_buf: String::new(),
             rename_focus: false,
@@ -517,9 +521,10 @@ impl FlintApp {
 
     /// Send mouse events to the program in a pane that asked for them (Claude Code, vim, ...).
     /// Encoded as SGR when the program asked for SGR, otherwise as the classic X10 form.
-    fn mouse_report(&mut self, ctx: &egui::Context, id: PaneId, rect: Rect, origin: Pos2, cell: Vec2) {
+    /// With something of Flint's over the pane there (`covered`), a press and the wheel are for that.
+    fn mouse_report(&mut self, ctx: &egui::Context, id: PaneId, rect: Rect, origin: Pos2, cell: Vec2, covered: bool) {
         let events = ctx.input(|i| i.events.clone());
-        let hover = ctx.input(|i| i.pointer.hover_pos());
+        let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|_| !covered);
         let Some(pane) = self.panes.get(&id) else { return };
         let (sgr, drag, motion) = {
             let term = pane.term.lock();
@@ -539,7 +544,7 @@ impl FlintApp {
         let mut out = Vec::new();
         for event in events {
             match event {
-                Event::PointerButton { pos, button, pressed, .. } if rect.contains(pos) => {
+                Event::PointerButton { pos, button, pressed, .. } if rect.contains(pos) && (!covered || (!pressed && self.mouse_button.is_some())) => {
                     let code = match button {
                         egui::PointerButton::Primary => 0,
                         egui::PointerButton::Middle => 1,
@@ -1351,8 +1356,15 @@ impl FlintApp {
     }
 
     fn handle_text_input(&mut self, ctx: &egui::Context) {
+        let popup = self.confirm_open() || self.font_picker;
+        if !popup && self.find.is_none() && self.renaming.is_none() {
+            release_focus(ctx);
+        }
         if ctx.wants_keyboard_input() {
             return;
+        }
+        if !popup {
+            keep_focus_off_widgets(ctx);
         }
         let events = ctx.input(|i| i.events.clone());
         let Some(tab) = self.tabs.get(self.active) else { return };
@@ -1657,6 +1669,10 @@ impl FlintApp {
         self.last_rects.insert(tab_index, rects.clone());
         let mut pane_to_close: Option<PaneId> = None;
 
+        // A dialog, a menu or the What's New card is under the pointer: the mouse is not the terminal's.
+        let under_pointer = ctx.input(|i| i.pointer.latest_pos()).and_then(|p| ctx.layer_id_at(p));
+        let covered = under_pointer.is_some_and(|layer| layer.order != egui::Order::Background);
+
         let painter = ui.painter_at(full);
         painter.rect_filled(full, 0.0, pal.bg);
 
@@ -1728,7 +1744,7 @@ impl FlintApp {
             // With several panes, a × appears at the top right of the pane under the pointer.
             if rects.len() > 1 {
                 let mark = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.top() + 16.0), Vec2::splat(20.0));
-                let hover = ui.input(|i| i.pointer.hover_pos());
+                let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| !covered);
                 if hover.is_some_and(|p| rect.contains(p)) {
                     painter.text(mark.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(15.0), if hover.is_some_and(|p| mark.contains(p)) { pal.text } else { pal.muted });
                     if ui.input(|i| i.pointer.primary_clicked()) && hover.is_some_and(|p| mark.contains(p)) {
@@ -1768,7 +1784,7 @@ impl FlintApp {
             let mouse_mode = self.panes.get(id).is_some_and(|p| p.term.lock().mode().intersects(TermMode::MOUSE_MODE))
                 && !ctx.input(|i| i.modifiers.shift);
             if mouse_mode {
-                self.mouse_report(ctx, *id, *rect, text_rect.min, cell);
+                self.mouse_report(ctx, *id, *rect, text_rect.min, cell, covered);
                 continue;
             }
             let pointer = resp.interact_pointer_pos();
@@ -2357,9 +2373,9 @@ impl FlintApp {
             return;
         }
         let pal = self.pal;
-        // Enter is the primary button (Quit), Esc and a click outside cancel.
-        let mut confirm = ctx.input(|i| i.key_pressed(Key::Enter));
-        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "quit-backdrop");
+        // Enter is the primary button (Quit), Esc and a click outside cancel. Settings behind it stays open.
+        let (mut confirm, esc) = dialog_keys(ctx);
+        let mut cancel = esc || widgets::dialog_backdrop(ctx, "quit-backdrop");
         widgets::dialog(ctx, &pal, "quit-dialog", 340.0, "Quit Flint?", |ui| {
             // A ⌘N window does not save its tabs, so it does not promise them.
             let text = if self.ephemeral {
@@ -2646,10 +2662,47 @@ impl FlintApp {
         }
     }
 
-    /// Testing aid: FLINT_SNAPSHOT=file.png saves what the window shows after 4 s and quits (`main.rs` keeps
-    /// that window off screen and Flint in the background).
+    /// Testing aid: FLINT_TEST_TYPE="3:ls\r" types that after 3 s, as if on the keyboard; FLINT_TEST_CLICK="3:100,200"
+    /// clicks there. Several go one after the other, separated by "|". Debug builds only.
+    fn test_input(&mut self, raw: &mut egui::RawInput) {
+        let at = self.started_at.elapsed().as_secs_f64();
+        let due = |name: &str, done: usize| {
+            let all = std::env::var(name).ok()?;
+            let (secs, what) = all.split('|').nth(done)?.split_once(':')?;
+            (at > secs.parse().ok()?).then(|| what.to_string())
+        };
+        if let Some(text) = due("FLINT_TEST_TYPE", self.test_typed) {
+            self.test_typed += 1;
+            for c in text.replace("\\r", "\r").replace("\\t", "\t").replace("\\e", "\x1b").chars() {
+                let key = match c {
+                    '\r' => Key::Enter,
+                    '\t' => Key::Tab,
+                    '\x1b' => Key::Escape,
+                    _ => {
+                        raw.events.push(Event::Text(c.to_string()));
+                        continue;
+                    }
+                };
+                for pressed in [true, false] {
+                    raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+                }
+            }
+        }
+        if let Some((x, y)) = due("FLINT_TEST_CLICK", self.test_clicked).and_then(|p| p.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))) {
+            self.test_clicked += 1;
+            let pos = Pos2::new(x, y);
+            raw.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                raw.events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+        }
+    }
+
+    /// Testing aid: FLINT_SNAPSHOT=file.png saves what the window shows after 4 s (FLINT_SNAPSHOT_AFTER=secs) and quits
+    /// (`main.rs` keeps that window off screen and Flint in the background).
     fn take_picture(&mut self, ctx: &egui::Context) {
         let Some(path) = std::env::var_os("FLINT_SNAPSHOT") else { return };
+        let after = std::env::var("FLINT_SNAPSHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0);
         let shot = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
                 Event::Screenshot { image, .. } => Some(image.clone()),
@@ -2664,7 +2717,7 @@ impl FlintApp {
             }
             self.quit_confirmed = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
-        } else if !self.test_picture && self.started_at.elapsed() > Duration::from_secs(4) {
+        } else if !self.test_picture && self.started_at.elapsed().as_secs_f64() > after {
             self.test_picture = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -2694,6 +2747,19 @@ fn dialog_keys(ctx: &egui::Context) -> (bool, bool) {
         let held = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, repeat: true, .. }));
         (i.consume_key(Modifiers::NONE, Key::Enter) && !held, i.consume_key(Modifiers::NONE, Key::Escape))
     })
+}
+
+/// Take the keyboard back from a button or a row that still has it, from a dialog that is closed now.
+fn release_focus(ctx: &egui::Context) {
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
+/// The keys of this frame are the terminal's. egui would also take Tab to focus the next button, a tab row say, and
+/// from then on the keyboard would belong to that.
+fn keep_focus_off_widgets(ctx: &egui::Context) {
+    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
 }
 
 /// The app icon as a texture. Mipmaps keep it smooth at About's size, well under its 256 pixels.
@@ -2847,6 +2913,12 @@ impl eframe::App for FlintApp {
         if self.profile.enabled() {
             let (tabs, panes) = (self.tabs.len(), self.panes.len());
             self.profile.frame(frame_start.elapsed(), tabs, panes);
+        }
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if cfg!(debug_assertions) {
+            self.test_input(raw);
         }
     }
 
@@ -3199,6 +3271,30 @@ mod update_window_tests {
         assert_eq!(frame(vec![enter(true)]), (false, false));
         assert_eq!(frame(vec![enter(false)]), (false, false));
         assert_eq!(frame(vec![enter(true)]), (true, false));
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::{keep_focus_off_widgets, release_focus};
+    use egui::{Event, Key, Modifiers, RawInput, Sense, Vec2};
+
+    #[test]
+    fn tab_in_the_terminal_leaves_the_keyboard_there() {
+        let ctx = egui::Context::default();
+        let tab_key = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let frame = |events: Vec<Event>, before: &dyn Fn(&egui::Context)| {
+            let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+                before(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| ui.allocate_exact_size(Vec2::splat(20.0), Sense::click()));
+            });
+            ctx.wants_keyboard_input()
+        };
+        frame(vec![], &|_| {});
+        assert!(!frame(vec![tab_key.clone()], &keep_focus_off_widgets));
+        // In a dialog Tab does go from button to button; closing it gives the keyboard back.
+        assert!(frame(vec![tab_key], &|_| {}));
+        assert!(!frame(vec![], &release_focus));
     }
 }
 

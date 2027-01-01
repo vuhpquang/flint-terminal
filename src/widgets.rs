@@ -167,8 +167,9 @@ pub fn note_lines(notes: &str) -> Vec<NoteLine> {
 
 /// Release notes in a dialog, scrolling past `max_height`.
 pub fn notes(ui: &mut Ui, pal: &Palette, notes: &str, max_height: f32) {
-    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+        // The scroll bar lies over the right edge while the pointer is there: the text stops before it.
+        ui.set_width(ui.available_width() - 12.0);
         let mut after_bullet = false;
         for (i, line) in note_lines(notes).into_iter().enumerate() {
             let bullet = matches!(line, NoteLine::Bullet(_));
