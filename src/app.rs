@@ -249,10 +249,12 @@ impl FlintApp {
             mouse_pane: None,
             applied_dark: None,
             renaming: None,
-            // Testing aid (screenshots): FLINT_SETTINGS_PAGE=terminal|appearance opens that page.
+            // Testing aid (screenshots): FLINT_SETTINGS_PAGE=terminal|appearance|updates|about opens that page.
             settings_page: match std::env::var("FLINT_SETTINGS_PAGE").as_deref() {
                 Ok("terminal") => SettingsPage::Terminal,
                 Ok("appearance") => SettingsPage::Appearance,
+                Ok("updates") => SettingsPage::Updates,
+                Ok("about") => SettingsPage::About,
                 _ => SettingsPage::General,
             },
             tab_menu: None,
@@ -988,7 +990,7 @@ impl FlintApp {
                             let snoozed = now_secs() < self.settings.snoozed_until;
                             let skipped = self.settings.skipped_version.as_deref() == Some(rel.version.as_str());
                             if manual {
-                                self.update_status = format!("Flint {} is available", rel.version);
+                                self.update_status = format!("Có Flint {}", rel.version);
                                 self.offer = Some(rel);
                             } else if !snoozed && !skipped && self.settings.check_updates {
                                 self.offer = Some(rel);
@@ -996,7 +998,7 @@ impl FlintApp {
                         }
                         Ok(None) => {
                             if manual {
-                                self.update_status = format!("Flint {} is up to date", env!("CARGO_PKG_VERSION"));
+                                self.update_status = format!("Flint {} là bản mới nhất", env!("CARGO_PKG_VERSION"));
                             }
                         }
                         Err(e) => {
@@ -1576,7 +1578,7 @@ impl FlintApp {
                     painter.text(
                         rect.left_bottom() + Vec2::new(14.0, -12.0),
                         egui::Align2::LEFT_BOTTOM,
-                        "Process ended. ⌘W closes this pane.",
+                        if cfg!(target_os = "macos") { "Lệnh đã kết thúc. ⌘W đóng khung này." } else { "Lệnh đã kết thúc. Ctrl+Shift+W đóng khung này." },
                         FontId::proportional(12.0),
                         pal.muted,
                     );
@@ -2032,7 +2034,6 @@ impl FlintApp {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.middle_click_paste).clicked();
                     });
                     widgets::divider(ui, pal);
-                    widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Âm thanh khi có chuông", Some("Tối đa một tiếng mỗi giây"), |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.bell_sound).clicked();
                     });
@@ -2049,7 +2050,6 @@ impl FlintApp {
                             crate::util::set_secure_input(self.settings.secure_input);
                         }
                     });
-                    widgets::divider(ui, pal);
                     widgets::divider(ui, pal);
                     widgets::row(ui, pal, "Báo khi lệnh dài chạy xong", Some("Khi lệnh chạy quá 10 giây và tab đó không được xem"), |ui| {
                         *changed |= widgets::toggle(ui, pal, &mut self.settings.notify_done).clicked();
@@ -2131,7 +2131,7 @@ impl FlintApp {
                     widgets::row(ui, pal, "Mã nguồn", Some("github.com/vuhpquang/flint-terminal"), |_| {});
                 });
                 ui.add_space(10.0);
-                ui.label(RichText::new("© 2026 Ha Phung Quang Vu").size(11.0).color(pal.muted));
+                ui.label(RichText::new("© 2026–2027 Ha Phung Quang Vu").size(11.0).color(pal.muted));
             }
         }
         let _ = ctx;
