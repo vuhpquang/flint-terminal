@@ -2091,13 +2091,8 @@ impl FlintApp {
                             *changed |= hex_button(ui, &mut colors.fg);
                         });
                         widgets::divider(ui, pal);
-                        widgets::row(ui, pal, "ANSI colors", None, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for hex in colors.ansi.iter_mut() {
-                                    *changed |= hex_button(ui, hex);
-                                }
-                            });
-                        });
+                        // The eight normal colors, and the eight bright ones under them.
+                        widgets::row_grid(ui, pal, "ANSI colors", colors.ansi.len(), 8, |ui, i| *changed |= hex_button(ui, &mut colors.ansi[i]));
                         widgets::divider(ui, pal);
                         widgets::row(ui, pal, "Default colors", None, |ui| {
                             if widgets::button(ui, pal, "Restore", true).clicked() {

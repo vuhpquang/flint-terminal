@@ -60,9 +60,28 @@ pub fn row_detail(ui: &mut Ui, pal: &Palette, label: RichText, detail: Option<&s
     });
 }
 
+/// A row whose control is `count` small buttons in lines of `columns`, in reading order. The row is as high as the lines
+/// need. Every cell is `interact_size` large, as egui's color buttons are.
+pub fn row_grid(ui: &mut Ui, pal: &Palette, label: &str, count: usize, columns: usize, mut cell: impl FnMut(&mut Ui, usize)) {
+    let (size, gap) = (ui.spacing().interact_size, ui.spacing().item_spacing);
+    let lines = count.div_ceil(columns);
+    let along = |n: usize, size: f32, gap: f32| n as f32 * size + n.saturating_sub(1) as f32 * gap;
+    let grid = Vec2::new(along(columns, size.x, gap.x), along(lines, size.y, gap.y));
+    let control = |ui: &mut Ui| {
+        ui.allocate_ui_with_layout(grid, egui::Layout::top_down(Align::Min), |ui| {
+            for line in 0..lines {
+                ui.horizontal(|ui| (line * columns..count.min((line + 1) * columns)).for_each(|i| cell(ui, i)));
+            }
+        });
+    };
+    row_frame(ui, ROW_HEIGHT.max(grid.y + 20.0), control, |ui| {
+        ui.label(RichText::new(label).size(13.0).color(pal.text));
+    });
+}
+
 const ROW_HEIGHT: f32 = 46.0;
 
-/// The shape both rows share: the text, then the control at the right edge.
+/// The shape all rows share: the text, then the control at the right edge.
 fn row_frame(ui: &mut Ui, height: f32, control: impl FnOnce(&mut Ui), text: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(14.0);
@@ -411,7 +430,7 @@ pub fn list_item(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> Res
 mod tests {
     use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
 
-    use super::{NoteLine, button, dialog, dialog_actions, note_lines, row};
+    use super::{NoteLine, button, dialog, dialog_actions, note_lines, row, row_grid};
     use crate::theme::Palette;
 
     /// One frame without a window: the texts it painted, with their places.
@@ -453,6 +472,26 @@ mod tests {
         frame(&ctx, 1.0, vec![tab], add);
         let focused = (2..6).any(|t| shown(&frame(&ctx, t as f64, vec![], add)));
         assert!(focused, "no sentence on keyboard focus");
+    }
+
+    #[test]
+    fn a_grid_reads_left_to_right_and_keeps_its_distance_from_the_next_row() {
+        let pal = Palette::new(false);
+        let (mut cells, mut row) = (Vec::new(), Rect::NOTHING);
+        frame(&egui::Context::default(), 0.0, vec![], |ctx| {
+            cells.clear();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let add = |ui: &mut egui::Ui, _| cells.push(ui.allocate_exact_size(ui.spacing().interact_size, egui::Sense::click()).0);
+                row = ui.scope(|ui| row_grid(ui, &pal, "ANSI colors", 16, 8, add)).response.rect;
+            });
+        });
+        assert_eq!(cells.len(), 16);
+        for line in cells.chunks(8) {
+            assert!(line.windows(2).all(|w| w[0].right() < w[1].left() && w[0].top() == w[1].top()), "{line:?}");
+        }
+        assert!(cells[0].left() == cells[8].left() && cells[0].bottom() < cells[8].top());
+        let (above, below) = (cells[0].top() - row.top(), row.bottom() - cells[15].bottom());
+        assert!(above >= 9.0 && below >= 9.0, "{above} above, {below} below");
     }
 
     #[test]
