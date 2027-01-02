@@ -84,6 +84,8 @@ struct Probe {
     cwd: Option<PathBuf>,
     branch: Option<String>,
     program: Option<String>,
+    /// `Asked::count` of the pane's pointer when this was looked up.
+    pointer: u64,
 }
 
 enum UpdateMsg {
@@ -227,6 +229,8 @@ pub struct FlintApp {
     geom_placed: bool,
     /// Mouse button held down while the app in a pane asked for mouse reports.
     mouse_button: Option<u8>,
+    /// The cell the last mouse report was about: a move inside it is not reported again.
+    mouse_cell: Option<(PaneId, (usize, usize))>,
     /// The confirmation shown before the last tab (and so Flint) closes.
     quit_prompt: bool,
     /// Set once the user confirmed closing; the window close is then let through.
@@ -263,6 +267,7 @@ pub struct FlintApp {
     test_picture: bool,
     test_typed: usize,
     test_clicked: usize,
+    test_moved: usize,
     test_dialogs: bool,
     rename_buf: String,
     rename_focus: bool,
@@ -349,6 +354,7 @@ impl FlintApp {
             geom_pending: None,
             geom_placed: false,
             mouse_button: None,
+            mouse_cell: None,
             quit_prompt: false,
             quit_confirmed: false,
             find: None,
@@ -370,6 +376,7 @@ impl FlintApp {
             test_picture: false,
             test_typed: 0,
             test_clicked: 0,
+            test_moved: 0,
             test_dialogs: false,
             rename_buf: String::new(),
             rename_focus: false,
@@ -605,14 +612,14 @@ impl FlintApp {
                     };
                     let (c, r) = cell_at(pos);
                     self.mouse_button = pressed.then_some(code);
+                    self.mouse_cell = Some((id, (c, r)));
                     push_mouse(&mut out, sgr, code, c, r, pressed);
                 }
                 Event::PointerMoved(pos) if rect.contains(pos) => {
-                    if let Some(code) = self.mouse_button {
-                        if drag || motion {
-                            let (c, r) = cell_at(pos);
-                            push_mouse(&mut out, sgr, 32 + code, c, r, true);
-                        }
+                    let Some(code) = move_code(self.mouse_button, drag, motion, covered) else { continue };
+                    let (c, r) = cell_at(pos);
+                    if self.mouse_cell.replace((id, (c, r))) != Some((id, (c, r))) {
+                        push_mouse(&mut out, sgr, code, c, r, true);
                     }
                 }
                 Event::MouseWheel { delta, .. } => {
@@ -967,6 +974,7 @@ impl FlintApp {
                 TermEvent::ChildExit(_) | TermEvent::Exit => {
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.exited = true;
+                        p.pointer.set(None);
                     }
                     self.mark_attention(tab_index);
                 }
@@ -988,6 +996,11 @@ impl FlintApp {
             self.probe_busy = false;
             for p in probes {
                 if let Some(pane) = self.panes.get_mut(&p.pane) {
+                    // The program is gone and the shell is back. A program that is the pane's shell never shows
+                    // up here; it has the mouse, so it keeps its pointer.
+                    if p.program.is_none() && (pane.program.is_some() || !pane.term.lock().mode().intersects(TermMode::MOUSE_MODE)) {
+                        pane.pointer.forget(p.pointer);
+                    }
                     pane.cwd = p.cwd;
                     pane.program = p.program;
                 }
@@ -1004,21 +1017,21 @@ impl FlintApp {
         if !self.probe_busy && self.last_probe.elapsed() >= POLL_EVERY {
             self.last_probe = Instant::now();
             self.probe_busy = true;
-            // (pane, shell pid, PTY master fd): all read in the background, no process is spawned.
-            let input: Vec<(PaneId, u32, i32)> =
-                self.panes.values().map(|p| (p.id, p.pid, p.master_fd)).collect();
+            // (pane, shell pid, PTY master fd, pointer count): all read in the background, no process is spawned.
+            let input: Vec<(PaneId, u32, i32, u64)> =
+                self.panes.values().map(|p| (p.id, p.pid, p.master_fd, p.pointer.count())).collect();
             let tx = self.probe_tx.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let probes = input
                     .into_iter()
-                    .map(|(pane, pid, fd)| {
+                    .map(|(pane, pid, fd, pointer)| {
                         // The shell is the login process's child; its folder changes with `cd`.
                         let shell = shell_of(pid);
                         let cwd = cwd_of(shell);
                         let branch = cwd.as_deref().and_then(git_branch);
                         let program = foreground_program(fd, shell);
-                        Probe { pane, cwd, branch, program }
+                        Probe { pane, cwd, branch, program, pointer }
                     })
                     .collect();
                 let _ = tx.send(probes);
@@ -1866,12 +1879,14 @@ impl FlintApp {
                 }
             }
             // With several panes, a × appears at the top right of the pane under the pointer.
+            let mut over_close = false;
             if rects.len() > 1 {
                 let mark = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.top() + 16.0), Vec2::splat(20.0));
                 let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| !covered);
                 if hover.is_some_and(|p| rect.contains(p)) {
-                    painter.text(mark.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(15.0), if hover.is_some_and(|p| mark.contains(p)) { pal.text } else { pal.muted });
-                    if ui.input(|i| i.pointer.primary_clicked()) && hover.is_some_and(|p| mark.contains(p)) {
+                    over_close = hover.is_some_and(|p| mark.contains(p));
+                    painter.text(mark.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(15.0), if over_close { pal.text } else { pal.muted });
+                    if ui.input(|i| i.pointer.primary_clicked()) && over_close {
                         pane_to_close = Some(*id);
                     }
                 }
@@ -1885,8 +1900,8 @@ impl FlintApp {
                 let point = render::grid_point(pos, text_rect.min, cell, pane.cols, pane.rows, offset);
                 link_at(&term, point, pane.cwd.as_deref()).map(|link| (link, offset))
             });
+            let over_link = hover_link.is_some();
             if let Some((link, offset)) = hover_link {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 let row = link.line.0 + offset as i32;
                 if row >= 0 {
                     let y = text_rect.min.y + (row as f32 + 1.0) * cell.y - 1.0;
@@ -1905,9 +1920,14 @@ impl FlintApp {
                 }
             }
             // A program that asked for mouse reports gets the mouse; Shift keeps selection for us.
-            let mouse_mode = self.panes.get(id).is_some_and(|p| p.term.lock().mode().intersects(TermMode::MOUSE_MODE))
-                && !ctx.input(|i| i.modifiers.shift);
-            if mouse_mode {
+            let shift = ctx.input(|i| i.modifiers.shift);
+            let mouse_mode = self.panes.get(id).is_some_and(|p| !p.exited && p.term.lock().mode().intersects(TermMode::MOUSE_MODE));
+            // The pointer: a selection being dragged keeps it outside the pane too.
+            if (resp.hovered() || resp.dragged()) && !covered && !over_close {
+                let asked = self.panes.get(id).and_then(|p| p.pointer.get());
+                ctx.set_cursor_icon(crate::pointer::over_text(over_link, mouse_mode, shift, asked));
+            }
+            if mouse_mode && !shift {
                 self.mouse_report(ctx, *id, *rect, text_rect.min, cell, covered);
                 continue;
             }
@@ -2834,7 +2854,8 @@ impl FlintApp {
     }
 
     /// Testing aid: FLINT_TEST_TYPE="3:ls\r" types that after 3 s, as if on the keyboard; FLINT_TEST_CLICK="3:100,200"
-    /// clicks there. Several go one after the other, separated by "|". Debug builds only.
+    /// clicks there and FLINT_TEST_MOVE="3:100,200" only moves the mouse there. Several go one after the other, separated
+    /// by "|". Debug builds only.
     fn test_input(&mut self, raw: &mut egui::RawInput) {
         let at = self.started_at.elapsed().as_secs_f64();
         let due = |name: &str, done: usize| {
@@ -2859,9 +2880,13 @@ impl FlintApp {
                 }
             }
         }
-        if let Some((x, y)) = due("FLINT_TEST_CLICK", self.test_clicked).and_then(|p| p.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))) {
+        let place = |p: String| p.split_once(',').and_then(|(x, y)| Some(Pos2::new(x.parse().ok()?, y.parse().ok()?)));
+        if let Some(pos) = due("FLINT_TEST_MOVE", self.test_moved).and_then(place) {
+            self.test_moved += 1;
+            raw.events.push(Event::PointerMoved(pos));
+        }
+        if let Some(pos) = due("FLINT_TEST_CLICK", self.test_clicked).and_then(place) {
             self.test_clicked += 1;
-            let pos = Pos2::new(x, y);
             raw.events.push(Event::PointerMoved(pos));
             for pressed in [true, false] {
                 raw.events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
@@ -2870,7 +2895,8 @@ impl FlintApp {
     }
 
     /// Testing aid: FLINT_SNAPSHOT=file.png saves what the window shows after 4 s (FLINT_SNAPSHOT_AFTER=secs) and quits
-    /// (`main.rs` keeps that window off screen and Flint in the background).
+    /// (`main.rs` keeps that window off screen and Flint in the background). The mouse pointer isn't in the picture:
+    /// its name goes to stderr.
     fn take_picture(&mut self, ctx: &egui::Context) {
         let Some(path) = std::env::var_os("FLINT_SNAPSHOT") else { return };
         let after = std::env::var("FLINT_SNAPSHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0);
@@ -2890,6 +2916,7 @@ impl FlintApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if !self.test_picture && self.started_at.elapsed().as_secs_f64() > after {
             self.test_picture = true;
+            eprintln!("flint: the pointer is {:?}", ctx.output(|o| o.cursor_icon));
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
         }
     }
@@ -3199,6 +3226,16 @@ fn section_label(ui: &mut egui::Ui, pal: &Palette, text: &str) {
     ui.add_space(6.0);
 }
 
+/// The code of a mouse move, when the program asked for it: with a button held (modes 1002 and 1003) it is a drag,
+/// without one (only 1003) a hover. Claude Code lights up what is under the pointer from hovers, and answers them
+/// with the pointer it wants (`pointer`). Over something of Flint's (`covered`) there is no hover.
+fn move_code(held: Option<u8>, drag: bool, motion: bool, covered: bool) -> Option<u8> {
+    match held {
+        Some(button) => (drag || motion).then_some(32 + button),
+        None => (motion && !covered).then_some(35),
+    }
+}
+
 /// One mouse report. SGR: `CSI < code ; col ; row M|m`. X10: `CSI M` with bytes offset by 32
 /// (release is code 3). Coordinates are 0-based here and 1-based on the wire.
 fn push_mouse(out: &mut Vec<u8>, sgr: bool, code: u8, col: usize, row: usize, pressed: bool) {
@@ -3393,6 +3430,33 @@ mod prompt_tests {
         assert_eq!(prompt_offset(false, &marks, 100, 10), Some(0));
         assert_eq!(prompt_offset(false, &[], 100, 40), Some(0));
         assert_eq!(prompt_offset(true, &[], 100, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::{move_code, push_mouse};
+
+    #[test]
+    fn moves_are_reported_as_the_program_asked() {
+        // Mode 1003: every move, also with no button held; not what happens over a dialog of Flint's.
+        assert_eq!(move_code(None, false, true, false), Some(35));
+        assert_eq!(move_code(None, false, true, true), None);
+        // Mode 1002: only with a button held, and until it is let go. Mode 1000: clicks only.
+        assert_eq!(move_code(None, true, false, false), None);
+        assert_eq!(move_code(Some(0), true, false, false), Some(32));
+        assert_eq!(move_code(Some(2), false, true, true), Some(34));
+        assert_eq!(move_code(Some(0), false, false, false), None);
+    }
+
+    #[test]
+    fn a_hover_on_the_wire() {
+        let mut out = Vec::new();
+        push_mouse(&mut out, true, 35, 9, 4, true);
+        assert_eq!(out, b"\x1b[<35;10;5M");
+        out.clear();
+        push_mouse(&mut out, false, 35, 9, 4, true);
+        assert_eq!(out, [0x1b, b'[', b'M', 67, 42, 37]);
     }
 }
 

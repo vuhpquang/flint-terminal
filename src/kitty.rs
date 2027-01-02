@@ -7,6 +7,9 @@
 //! Supported: transmit (`a=t`), transmit and show (`a=T`), show a sent picture (`a=p`), delete
 //! (`a=d`), query (`a=q`); PNG (`f=100`), raw RGB/RGBA (`f=24`/`f=32`) sent in one or more chunks
 //! (`m=1`), direct transmission only. Compression and files are not supported.
+//!
+//! `Filter` also reads the pointer a program asks for (OSC 22, see `pointer`) and what ends it; those bytes stay
+//! in the stream.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -18,6 +21,8 @@ use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptio
 
 use crate::kitty_diacritics::DIACRITICS;
 use crate::pane::{Listener, Pane};
+#[cfg(unix)]
+use crate::pointer::Asked;
 
 /// The character a program prints for each cell of a Unicode placeholder picture (`U=1`).
 pub const PLACEHOLDER: char = '\u{10EEEE}';
@@ -378,6 +383,8 @@ enum Scan {
     ApcEsc,
     /// Inside a CSI sequence (`ESC [`), kept until its final byte: only XTVERSION is taken out.
     Csi,
+    /// Inside an OSC sequence (`ESC ]`) that may be OSC 22; any other one is `Text` after its first bytes.
+    Osc,
 }
 
 /// Reads the PTY master and takes kitty APC sequences out of the stream. Everything else is passed on
@@ -398,13 +405,17 @@ pub struct Filter {
     raw: Vec<u8>,
     /// Parameters of the CSI sequence being read (see `Scan::Csi`).
     csi: Vec<u8>,
+    /// Body of the OSC sequence being read (see `Scan::Osc`).
+    osc: Vec<u8>,
+    /// The pointer the program asked for, shared with the UI.
+    pointer: Arc<Asked>,
     /// `FLINT_KITTY_LOG=<file>`: append each graphics command's keys (never its payload) and each reply.
     log: Option<std::path::PathBuf>,
 }
 
 #[cfg(unix)]
 impl Filter {
-    pub fn new(master_fd: std::os::fd::RawFd, store: Arc<Mutex<Store>>) -> std::io::Result<Filter> {
+    pub fn new(master_fd: std::os::fd::RawFd, store: Arc<Mutex<Store>>, pointer: Arc<Asked>) -> std::io::Result<Filter> {
         use std::os::fd::FromRawFd;
         // SAFETY: fcntl returns a new fd we own; it is wrapped once in each File below. F_DUPFD_CLOEXEC
         // keeps the PTY master out of the shell's children (they would otherwise inherit it).
@@ -425,6 +436,8 @@ impl Filter {
             chunks: None,
             raw: vec![0; 64 * 1024],
             csi: Vec::new(),
+            osc: Vec::new(),
+            pointer,
             log: std::env::var_os("FLINT_KITTY_LOG").map(Into::into),
         })
     }
@@ -447,7 +460,15 @@ impl Filter {
                     } else if b == b'[' {
                         self.csi.clear();
                         Scan::Csi
+                    } else if b == b']' {
+                        self.osc.clear();
+                        self.out.extend_from_slice(b"\x1b]");
+                        Scan::Osc
                     } else {
+                        // RIS, a full reset.
+                        if b == b'c' {
+                            self.pointer.set(None);
+                        }
                         self.out.push(0x1b);
                         if b == 0x1b {
                             Scan::Esc
@@ -467,6 +488,9 @@ impl Filter {
                         if b == b'q' && (self.csi == b">" || self.csi == b">0") {
                             self.answer_version();
                         } else {
+                            if gives_mouse_back(&self.csi, b) {
+                                self.pointer.set(None);
+                            }
                             self.out.extend_from_slice(b"\x1b[");
                             let params = std::mem::take(&mut self.csi);
                             self.out.extend_from_slice(&params);
@@ -488,6 +512,20 @@ impl Filter {
                         }
                     }
                 },
+                Scan::Osc => {
+                    if b == 0x07 || b == 0x1b {
+                        if let Some(icon) = crate::pointer::parse(&self.osc) {
+                            self.pointer.set(icon);
+                        }
+                    }
+                    if b == 0x1b {
+                        Scan::Esc
+                    } else {
+                        self.out.push(b);
+                        self.osc.push(b);
+                        if b >= 0x20 && crate::pointer::may_be_request(&self.osc) { Scan::Osc } else { Scan::Text }
+                    }
+                }
                 Scan::Apc => {
                     if b == 0x1b {
                         Scan::ApcEsc
@@ -630,6 +668,17 @@ impl Filter {
     }
 }
 
+/// Whether a CSI sequence ends mouse reports (`CSI ? 1000 l`, 1002, 1003) or resets the terminal (`CSI ! p`).
+/// The pointer a program asked for goes with them.
+#[cfg(unix)]
+fn gives_mouse_back(params: &[u8], last: u8) -> bool {
+    match last {
+        b'l' => params.strip_prefix(b"?").is_some_and(|p| p.split(|&b| b == b';').any(|n| matches!(n, b"1000" | b"1002" | b"1003"))),
+        b'p' => params == b"!",
+        _ => false,
+    }
+}
+
 /// The one error a program sees when a file cannot be used, so the reply does not reveal whether a
 /// file exists, what it is, or how big it is.
 #[cfg(unix)]
@@ -730,8 +779,13 @@ pub struct GraphicsPty {
 
 #[cfg(unix)]
 impl GraphicsPty {
-    pub fn new(pty: alacritty_terminal::tty::Pty, master_fd: std::os::fd::RawFd, store: Arc<Mutex<Store>>) -> std::io::Result<GraphicsPty> {
-        let filter = Filter::new(master_fd, store)?;
+    pub fn new(
+        pty: alacritty_terminal::tty::Pty,
+        master_fd: std::os::fd::RawFd,
+        store: Arc<Mutex<Store>>,
+        pointer: Arc<Asked>,
+    ) -> std::io::Result<GraphicsPty> {
+        let filter = Filter::new(master_fd, store, pointer)?;
         Ok(GraphicsPty { pty, filter })
     }
 }
@@ -914,7 +968,7 @@ mod tests {
     fn chunks_stop_growing_at_the_payload_limit() {
         let null = std::fs::File::open("/dev/null").unwrap();
         let store = Arc::new(Mutex::new(Store::default()));
-        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&null), store).unwrap();
+        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&null), store, Arc::default()).unwrap();
         let mut chunk = b"Gi=1,m=1;".to_vec();
         chunk.resize(chunk.len() + MAX_PAYLOAD / 2 + 1, b'A');
         for _ in 0..3 {
@@ -947,7 +1001,7 @@ mod tests {
         // End of the program's output (write side only), so the filter sees end-of-file.
         unsafe { libc::shutdown(fds[1], libc::SHUT_WR) };
         let store = Arc::new(Mutex::new(Store::default()));
-        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&mine), store).unwrap();
+        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&mine), store, Arc::default()).unwrap();
         let mut out = Vec::new();
         let mut buf = [0u8; 64];
         loop {
@@ -973,7 +1027,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let (rd, mut wr) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
         let store = Arc::new(Mutex::new(Store::default()));
-        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&rd), store.clone()).unwrap();
+        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&rd), store.clone(), Arc::default()).unwrap();
         // 1x1 raw RGBA pixel, sent as one picture that is shown at once (a=T), in the middle of text.
         let pixel = base64_encode(&[255, 0, 0, 255]);
         let seq = format!("before\x1b_Ga=T,f=32,s=1,v=1,i=9;{pixel}\x1b\\after");
@@ -986,6 +1040,47 @@ mod tests {
         let store = store.lock().unwrap();
         assert!(store.images.contains_key(&9));
         assert_eq!(store.requests.get(&0).map(|r| r.image), Some(9));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pointer_is_read_from_the_stream_and_left_in_it() {
+        use egui::CursorIcon::{PointingHand, Text};
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let pointer = Arc::new(Asked::default());
+        let mut filter = Filter::new(std::os::fd::AsRawFd::as_raw_fd(&null), Arc::default(), pointer.clone()).unwrap();
+        // Each step is one read of the PTY: a sequence may be cut anywhere.
+        let steps: [(&[u8], Option<egui::CursorIcon>); 19] = [
+            (b"button\x1b]22;poin", None),
+            (b"ter\x07", Some(PointingHand)),
+            (b"\x1b", Some(PointingHand)),
+            (b"]2", Some(PointingHand)),
+            (b"2;text\x1b", Some(Text)),
+            (b"\\more", Some(Text)),
+            (b"\x1b]2;a title\x07\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", Some(Text)),
+            (b"\x1b]22;default\x07", None),
+            // The program gives the mouse back, with other modes in the same sequence; then not the mouse.
+            (b"\x1b]22;pointer\x1b\\", Some(PointingHand)),
+            (b"\x1b[?1006l\x1b[?25l\x1b[1003l\x1b[?1003h", Some(PointingHand)),
+            (b"\x1b[?25;10", Some(PointingHand)),
+            (b"03l", None),
+            // A reset of the terminal, soft and full.
+            (b"\x1b]22;pointer\x07\x1b[!p", None),
+            (b"\x1b]22;pointer\x07", Some(PointingHand)),
+            (b"\x1bc", None),
+            // Cut off by another sequence or by a control character, and far too long.
+            (b"\x1b]22;pointer\x1b[1m", Some(PointingHand)),
+            (b"\x1b]22;te\x18xt\x07", Some(PointingHand)),
+            (&[b'x'; 200], Some(PointingHand)),
+            (b"\x1b]22;\x07", None),
+        ];
+        let mut sent = Vec::new();
+        for (bytes, expected) in steps {
+            filter.feed(bytes);
+            sent.extend_from_slice(bytes);
+            assert_eq!(pointer.get(), expected, "after {:?}", String::from_utf8_lossy(bytes));
+        }
+        assert_eq!(String::from_utf8_lossy(&filter.out), String::from_utf8_lossy(&sent));
     }
 
     fn base64_encode(bytes: &[u8]) -> String {

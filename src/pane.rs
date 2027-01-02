@@ -18,6 +18,7 @@ use alacritty_terminal::term::Config;
 use alacritty_terminal::{Term, tty};
 
 use crate::layout::PaneId;
+use crate::pointer::Asked;
 use crate::render::PaintCache;
 
 /// Forwards terminal events to the UI thread, tagged with the pane id.
@@ -80,6 +81,8 @@ pub struct Pane {
     pub term: Arc<FairMutex<Term<Listener>>>,
     /// Pictures and their placements, shared with the PTY reader (see `kitty`).
     pub images: Arc<Mutex<crate::kitty::Store>>,
+    /// The mouse pointer the program asked for, shared with the PTY reader (see `pointer`).
+    pub pointer: Arc<Asked>,
     notifier: Notifier,
     /// Shell process id, used to read its working directory.
     pub pid: u32,
@@ -164,9 +167,10 @@ impl Pane {
         let master_fd = -1;
         let term = Arc::new(FairMutex::new(term));
         let images = Arc::new(Mutex::new(kitty::Store::default()));
+        let pointer = Arc::new(Asked::default());
         // Unix reads go through `kitty::Filter`, which takes picture sequences out of the stream.
         #[cfg(unix)]
-        let io = kitty::GraphicsPty::new(pty, master_fd, images.clone())?;
+        let io = kitty::GraphicsPty::new(pty, master_fd, images.clone(), pointer.clone())?;
         #[cfg(not(unix))]
         let io = pty;
         let event_loop = EventLoop::new(term.clone(), listener, io, true, false)?;
@@ -176,6 +180,7 @@ impl Pane {
             id,
             term,
             images,
+            pointer,
             notifier,
             pid,
             cols,

@@ -15,6 +15,7 @@ mod layout;
 #[cfg(target_os = "macos")]
 mod menu;
 mod pane;
+mod pointer;
 mod profile;
 mod render;
 mod session;
