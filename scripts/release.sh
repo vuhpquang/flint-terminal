@@ -38,6 +38,8 @@ fi
 if [ "$DRY_RUN" = 1 ]; then
   # Put back only the version line: other uncommitted edits in Cargo.toml stay.
   sed -i '' "s/^version = \".*\"/version = \"$OLD_VERSION\"/" Cargo.toml
+  # The build wrote the new version into the lock file too; left there, the next real release stops at "not clean".
+  sed -i '' "/^name = \"flint\"$/{n;s/^version = \".*\"/version = \"$OLD_VERSION\"/;}" Cargo.lock
   echo "dry run: $ZIP built, version bump reverted"
   exit 0
 fi
