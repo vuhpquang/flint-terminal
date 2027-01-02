@@ -2,7 +2,12 @@
 
 Work the owner asked for but not yet to be started. Take an item off when it ships.
 
-Nothing is waiting.
+- **Linux and Windows: a gear button at the bottom of the sidebar that opens Settings** (owner, 2027-01-02). Today Ctrl+Shift+,
+  is the only way in: the "Settings…" item is in the Mac's app menu (`src/menu.rs`), and the window has nothing to click. Check for
+  Updates and About are inside Settings, so they are out of reach too for anyone who doesn't know the shortcut. Show the owner where
+  the button goes before building it, and say what happens when the sidebar is hidden.
+  Look at the shortcut as well: egui takes the typed character before the physical key, so on a layout where Shift+, types a
+  character egui knows (German: `;`) Ctrl+Shift+, should not match. Read from the code of 1.3.0, not tried on a real machine.
 
 Found on the way, not asked for:
 
