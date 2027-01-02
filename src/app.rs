@@ -810,7 +810,7 @@ impl FlintApp {
         let mut confirm = ctx.input(|i| i.key_pressed(Key::Enter));
         let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape)) || widgets::dialog_backdrop(ctx, "close-backdrop");
         widgets::dialog(ctx, &pal, "close-dialog", 340.0, title, |ui| {
-            widgets::dialog_text(ui, &pal, &format!("This will stop {programs}."));
+            widgets::dialog_text(ui, &pal, &shown(ctx, format!("This will stop {programs}.")));
             ui.add_space(16.0);
             let (secondary, primary) = widgets::dialog_actions(ui, &pal, "Cancel", "Close", true);
             cancel |= secondary;
@@ -936,7 +936,7 @@ impl FlintApp {
                     if let Some(visible) = done_visible {
                         let looking = visible && ctx.input(|i| i.viewport().focused).unwrap_or(false);
                         if self.settings.notify_done && !looking {
-                            let name = tab_index.map(|i| self.tab_label(i).0).unwrap_or_else(|| "Flint".to_string());
+                            let name = tab_index.map(|i| self.tab_label(ctx, i).0).unwrap_or_else(|| "Flint".to_string());
                             crate::util::notify("Command finished", &name);
                         }
                     }
@@ -1043,8 +1043,8 @@ impl FlintApp {
         ctx.request_repaint_after(POLL_EVERY);
     }
 
-    /// Tab title (the folder of the focused pane) and the line under it (branch · program).
-    fn tab_label(&self, index: usize) -> (String, Option<String>) {
+    /// Tab title (the folder of the focused pane) and the line under it (branch · program), for showing only.
+    fn tab_label(&self, ctx: &egui::Context, index: usize) -> (String, Option<String>) {
         let tab = &self.tabs[index];
         let pane = self.panes.get(&tab.focused);
         let title = tab
@@ -1061,7 +1061,7 @@ impl FlintApp {
             parts.push(prog);
         }
         let sub = (!parts.is_empty()).then(|| parts.join(" · "));
-        (title, sub)
+        (shown(ctx, title), sub.map(|sub| shown(ctx, sub)))
     }
 
     // Updates
@@ -1595,7 +1595,7 @@ impl FlintApp {
         let mut row_rects = Vec::new();
         ui.add_space(6.0);
         for i in 0..self.tabs.len() {
-            let (title, sub) = self.tab_label(i);
+            let (title, sub) = self.tab_label(ctx, i);
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TAB_ROW), Sense::click());
             row_rects.push(rect);
             // A press on this row starts a possible drag; the pointer is tracked below.
@@ -1720,7 +1720,7 @@ impl FlintApp {
             self.select_tab(i);
         }
         if let Some(i) = rename {
-            self.start_rename(i);
+            self.start_rename(ctx, i);
         }
         if let Some(i) = close {
             self.ask_close_tab(i, ctx);
@@ -1742,9 +1742,9 @@ impl FlintApp {
         };
     }
 
-    fn start_rename(&mut self, index: usize) {
+    fn start_rename(&mut self, ctx: &egui::Context, index: usize) {
         self.renaming = Some(index);
-        self.rename_buf = self.tab_label(index).0;
+        self.rename_buf = self.tab_label(ctx, index).0;
         self.rename_focus = true;
     }
 
@@ -2658,7 +2658,7 @@ impl FlintApp {
             PaneAction::SplitDown => self.split(ctx, false),
             PaneAction::Close => self.ask_close_pane(ctx),
             PaneAction::Zoom => self.toggle_zoom(),
-            PaneAction::RenameTab => self.start_rename(index),
+            PaneAction::RenameTab => self.start_rename(ctx, index),
             PaneAction::Clear => self.clear_focused(),
             PaneAction::Export => self.export_scrollback(),
         }
@@ -2712,7 +2712,7 @@ impl FlintApp {
             self.tab_menu = None;
         }
         match action {
-            Some(MenuAction::Rename) => self.start_rename(index),
+            Some(MenuAction::Rename) => self.start_rename(ctx, index),
             Some(MenuAction::Split(vertical)) => {
                 self.select_tab(index);
                 self.split(ctx, vertical);
@@ -3123,7 +3123,7 @@ impl eframe::App for FlintApp {
 
         // The window title only changes when the tab does, not every frame.
         if !self.tabs.is_empty() {
-            let (title, _) = self.tab_label(self.active);
+            let (title, _) = self.tab_label(ctx, self.active);
             let full = format!("{title} — Flint");
             if full != self.last_title {
                 ctx.send_viewport_cmd(ViewportCommand::Title(full.clone()));
@@ -3387,6 +3387,11 @@ fn shell_quote(path: &str) -> Option<String> {
     } else {
         Some(format!("'{path}'"))
     }
+}
+
+/// A name as the interface can show it: egui leaves accents that are characters of their own beside their letter.
+fn shown(ctx: &egui::Context, name: String) -> String {
+    crate::accents::text(name, |c| ctx.fonts_mut(|f| f.has_glyph(&FontId::proportional(13.0), c)))
 }
 
 /// The home folder, the default folder of a new tab.

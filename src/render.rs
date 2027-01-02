@@ -10,11 +10,13 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::TermDamage;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use alacritty_terminal::Term;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2};
 
+use crate::accents::{self, Letter, Place};
 use crate::fonts::{Faces, Style};
 use crate::pane::{Listener, Pane};
 use crate::theme::Palette;
@@ -309,6 +311,9 @@ fn row_signature(term: &Term<Listener>, row: usize, offset: usize, cols: usize, 
         let point = Point::new(line, Column(col));
         let c = &grid[point];
         c.c.hash(&mut hasher);
+        if let Some(accents) = zero_width(c) {
+            accents.hash(&mut hasher);
+        }
         pal.resolve(c.fg).hash(&mut hasher);
         pal.resolve(c.bg).hash(&mut hasher);
         c.flags.bits().hash(&mut hasher);
@@ -318,6 +323,12 @@ fn row_signature(term: &Term<Listener>, row: usize, offset: usize, cols: usize, 
         selection.is_some_and(|s| s.contains(point)).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// The characters without a width of their own in a cell, if it has any. Hardly any cell does.
+#[inline]
+fn zero_width(cell: &Cell) -> Option<&[char]> {
+    cell.zerowidth().filter(|all| !all.is_empty())
 }
 
 /// Cells next to each other that are laid out as one piece of text.
@@ -418,7 +429,16 @@ fn build_row(
             run = Some(Run { from: col, cells: 0, text: String::new(), fg, style });
         }
         if let Some(run) = run.as_mut() {
-            run.text.push(c.c);
+            let font = look.faces.get(style);
+            let mut shown = c.c;
+            if let Some(all) = zero_width(c) {
+                let letter = accents::letter(c.c, all, |c| painter.fonts_mut(|f| f.has_glyph(font, c)));
+                let before = (col - run.from) as f32 * cell.x;
+                let marks = draw_marks(painter, font, fg, &letter, before, (cell.x, width));
+                out.texts.extend(marks.into_iter().map(|(down, galley)| (top_left(run.from) + Vec2::new(0.0, down), galley)));
+                shown = letter.c;
+            }
+            run.text.push(shown);
             run.cells += width;
         }
         if wide {
@@ -449,6 +469,49 @@ fn build_row(
         }
     }
     out
+}
+
+/// The marks over a letter that is no single character, such as an x with an acute: each one is a text of its own, with
+/// how far down it goes. They are laid out like the letter, `before` points into its run, so they sit on the same pixels.
+fn draw_marks(painter: &Painter, font: &FontId, fg: Color32, letter: &Letter, before: f32, (cell, width): (f32, usize)) -> Vec<(f32, Arc<Galley>)> {
+    let set = |c: char, before: f32| {
+        let mut job = LayoutJob::default();
+        job.append(&c.to_string(), before, TextFormat::simple(font.clone(), fg));
+        painter.layout_job(job)
+    };
+    // What a character covers, from where its cell starts.
+    let ink = |c: char| {
+        let galley = set(c, 0.0);
+        let glyph = galley.rows.first()?.glyphs.first()?;
+        let ink = Rect::from_min_size(Pos2::new(0.0, glyph.pos.y) + glyph.uv_rect.offset, glyph.uv_rect.size);
+        (!glyph.uv_rect.is_nothing()).then_some(ink)
+    };
+    if letter.marks.is_empty() {
+        return Vec::new();
+    }
+    let (Some(plain), Some(mut taken)) = (ink('o'), ink(letter.c)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for mark in letter.marks.iter().filter(|m| painter.fonts_mut(|f| f.has_glyph(font, **m))) {
+        let Some(ink) = ink(*mark) else { continue };
+        // A mark starts at the left edge of its letter, in its middle or at its right edge, as the font's makers like.
+        // It is meant to end up about in the middle.
+        let halves = ((0.5 - ink.center().x / cell) * 2.0).round();
+        let start = ((width as f32 - 1.0) + halves) * cell / 2.0;
+        let down = down_by(accents::place(*mark), plain, taken);
+        taken = taken.union(ink.translate(Vec2::new(0.0, down)));
+        out.push((down, set(*mark, before + start)));
+    }
+    out
+}
+
+/// How far down a mark goes. Fonts draw it for a letter like o (`plain`): over a tall letter, or over another mark, it
+/// goes up, and under a letter with a tail down.
+fn down_by(place: Place, plain: Rect, taken: Rect) -> f32 {
+    match place {
+        Place::Above => (taken.top() - plain.top()).min(0.0),
+        Place::Below => (taken.bottom() - plain.bottom()).max(0.0),
+        Place::Through => 0.0,
+    }
 }
 
 /// The bars of a straight underline from `x0` to `x1`, relative to the row's top left.
@@ -540,6 +603,89 @@ mod tests {
             let half = lines.thick / 2.0;
             assert!(points.iter().all(|p| p.y - half >= 13.0 - 0.001 && p.y + half <= CELL.y + 0.001), "{points:?}");
         }
+    }
+
+    /// Lines of a terminal as `build_row` lays them out, in Flint's fonts on a 2x screen, with the font's cell.
+    fn painted(input: &str) -> (Vec<RowPaint>, Vec<u64>, Vec2, String) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions("", None));
+        ctx.set_pixels_per_point(2.0);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let listener = Listener { id: 1, tx, ctx: ctx.clone(), visible: Arc::new(true.into()) };
+        let (cols, rows) = (40, input.lines().count());
+        let mut term = Term::new(Default::default(), &crate::pane::Dims { cols, rows }, listener);
+        let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+        parser.advance(&mut term, input.replace('\n', "\r\n").as_bytes());
+        let text = term.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(rows as i32 - 1), Column(cols - 1)));
+        let pal = crate::theme::Palette::new(true);
+        let mut out = None;
+        // The fonts and the scale are in use from the second frame.
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.debug_painter();
+                let faces = Faces::new(ctx, 13.0);
+                let look = Look { pal: &pal, faces: &faces, paper: pal.term_bg() };
+                let painted = (0..rows).map(|row| build_row(&painter, &term, row, 0, cols, &look, None)).collect();
+                let sigs = (0..rows).map(|row| row_signature(&term, row, 0, cols, &pal, None)).collect();
+                out = Some((painted, sigs, faces.cell));
+            });
+        }
+        let (painted, sigs, cell) = out.unwrap();
+        (painted, sigs, cell, text)
+    }
+
+    /// Where each glyph of a row is inked, without the height of the rows above it.
+    fn inked(paint: &RowPaint, row: usize, cell: Vec2) -> Vec<(char, Rect)> {
+        let glyphs = paint.texts.iter().flat_map(|(pos, galley)| {
+            let at = pos.to_vec2() - Vec2::new(0.0, row as f32 * cell.y);
+            galley.rows[0].glyphs.iter().map(move |g| (g.chr, Rect::from_min_size(g.pos + at + g.uv_rect.offset, g.uv_rect.size)))
+        });
+        glyphs.collect()
+    }
+
+    #[test]
+    fn a_letter_and_its_accents_are_drawn_as_the_letter() {
+        // The same name, its accents apart and together, in each style and with a line, faint and inverse.
+        let (apart, whole) = ("Tie\u{302}\u{301}ng Vie\u{323}\u{302}t u\u{31b}\u{303}", "Ti\u{1ebf}ng Vi\u{1ec7}t \u{1eef}");
+        for sgr in ["0", "1", "3", "1;3", "2", "4", "7", "9;31"] {
+            let (rows, sigs, cell, text) = painted(&format!("\x1b[{sgr}m{apart}|\x1b[0m\n\x1b[{sgr}m{whole}|\x1b[0m"));
+            assert_eq!(inked(&rows[0], 0, cell), inked(&rows[1], 1, cell), "SGR {sgr}");
+            assert_eq!(rows[0].bgs.len(), rows[1].bgs.len());
+            assert_ne!(sigs[0], sigs[1]);
+            // What is copied is what was printed.
+            assert_eq!(text.lines().map(str::trim_end).collect::<Vec<_>>(), [format!("{apart}|"), format!("{whole}|")]);
+        }
+    }
+
+    #[test]
+    fn a_row_is_laid_out_again_when_an_accent_arrives() {
+        let (_, sigs, ..) = painted("e\ne\u{301}\nx\u{200d}\nx");
+        assert_ne!(sigs[0], sigs[1]);
+    }
+
+    #[test]
+    fn a_mark_without_a_letter_of_its_own_is_over_its_letter() {
+        for sgr in ["0", "1", "3", "1;3"] {
+            let (rows, _, cell, _) = painted(&format!("\x1b[{sgr}mabx\u{301}X\u{301}x\u{302}\u{301}g\u{325}c"));
+            let all = inked(&rows[0], 0, cell);
+            let (letters, marks): (Vec<_>, Vec<_>) = all.into_iter().partition(|(c, _)| c.is_ascii());
+            assert_eq!(letters.iter().map(|(c, _)| *c).collect::<String>(), "abxXxgc");
+            assert_eq!(marks.iter().map(|(c, _)| *c).collect::<String>(), "\u{301}\u{301}\u{302}\u{301}\u{325}");
+            let middle = |col: usize| (col as f32 + 0.5) * cell.x;
+            for ((mark, ink), col) in marks.iter().zip([2, 3, 4, 4, 5]) {
+                let letter = letters[col].1;
+                assert!((ink.center().x - middle(col)).abs() < 0.25 * cell.x, "{mark:?} at {ink:?} in column {col}, SGR {sgr}");
+                let apart = if *mark == '\u{325}' { ink.top() >= letter.bottom() } else { ink.bottom() <= letter.top() };
+                assert!(apart, "{mark:?} at {ink:?} over {letter:?}, SGR {sgr}");
+            }
+            assert!(marks[3].1.bottom() <= marks[2].1.top(), "one mark over the other");
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_mark_leaves_the_row_as_it_is() {
+        let (rows, _, cell, _) = painted("a\u{200d}b\u{fe0f}c\u{20e3}d\nabcd");
+        assert_eq!(inked(&rows[0], 0, cell), inked(&rows[1], 1, cell));
     }
 
     #[test]

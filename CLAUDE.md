@@ -48,6 +48,7 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - `src/pane.rs` — one terminal: shell on a PTY, events forwarded to the UI thread.
 - `src/layout.rs` — split tree of a tab (pure, unit-tested).
 - `src/render.rs` — paints the cell grid; text in runs of same-style cells, underlines and strikethrough as quads on whole pixels (`Lines`).
+- `src/accents.rs` — puts a letter and its separate accents together (macOS file names), for drawing only (pure, unit-tested).
 - `src/fonts.rs` — the terminal font in four styles (`Faces`): the bundled one, or the faces of the family chosen in Settings.
 - `src/pointer.rs` — which mouse pointer a pane shows, and the one its program asked for with OSC 22 (pure, unit-tested).
 - `src/kitty.rs` — pictures (kitty graphics protocol): `Filter` takes APC sequences out of the PTY stream (and reads OSC 22 on the way, leaving it in), `Store` holds images and placements, `draw` paints them.
@@ -101,6 +102,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
   or gives the mouse back. Windows has no `Filter`, so no OSC 22. Claude Code sends OSC 22 only in answer to mouse moves (mode 1003).
 - Rows are kept painted (`RowPaint`): what changes their look must be in `Key` or `row_signature`, or set `paint.invalidate`.
   They also point into egui's glyph texture, which is a new one after a change of theme or font: `TextureWatch` sees that.
+- egui places no combining marks: text from outside (a folder, a branch, a title) goes through `shown` in `app.rs` before it is drawn. The grid,
+  copy, search and links keep the characters as the program printed them.
 - A style's letters must fill the same cell as the regular ones; `Faces::new` checks and falls back to the regular face.
 - egui draws a rectangle under 2 px as a soft line, and a 1 px dot as nothing: thin lines go through `paint_bars`.
 - The kitty protocol is on (`kitty_keyboard`): `keys::kitty_bytes` answers only while a program has asked for it.
