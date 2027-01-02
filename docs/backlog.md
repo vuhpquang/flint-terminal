@@ -8,6 +8,7 @@ Work the owner asked for but not yet to be started. Take an item off when it shi
   the button goes before building it, and say what happens when the sidebar is hidden.
   Look at the shortcut as well: egui takes the typed character before the physical key, so on a layout where Shift+, types a
   character egui knows (German: `;`) Ctrl+Shift+, should not match. Read from the code of 1.3.0, not tried on a real machine.
+  Three places drawn, the owner picks: https://claude.ai/artifact/VMhME8WnvATTnpkZqx7sKF. Recommended: A, a "Settings" row at the foot of the sidebar, and "Show Sidebar" and "Settings…" in the terminal's right-click menu for when the sidebar is hidden.
 
 Found on the way, not asked for:
 
