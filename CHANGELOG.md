@@ -3,7 +3,7 @@
 ## 1.3.0
 
 - Faint text looks faint: Claude Code's suggested prompt is grey now, so it no longer looks like something you typed.
-- Bold and italic text is shown in bold and italic, with your own font's faces if you chose another font in Settings.
+- Bold and italic text is shown in bold and italic, with your own font's faces if you chose another font in Settings. Letters that font lacks are bold and italic too.
 - Underlines (single, double, curly, dotted and dashed, in their own color), strikethrough and hidden text are drawn.
 - File names whose accents are stored apart from their letters, as macOS often does with Vietnamese names, show their accents: in the terminal, in tab titles and under them.
 - The mouse pointer is an I-beam over text, and an arrow while a program uses the mouse. Hold Shift to select there, and the I-beam is back.

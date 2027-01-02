@@ -120,62 +120,67 @@ fn face_of<'a>(faces: &[&'a FaceInfo], style: Style) -> Option<&'a FaceInfo> {
     }
 }
 
-/// The font files of an installed family, in the order of `Style::ALL`. None when the family isn't installed.
-fn family_data(db: &Database, family: &str) -> Option<[Option<FontData>; 4]> {
+/// The font files of an installed family, in the order of `Style::ALL`, each with the style it really has: a bold face
+/// may stand in for bold italic. None when the family isn't installed.
+fn family_data(db: &Database, family: &str) -> Option<[Option<(FontData, Style)>; 4]> {
     let faces: Vec<&FaceInfo> = db.faces().filter(|f| f.families.iter().any(|(name, _)| name == family)).collect();
     let data = Style::ALL.map(|style| {
+        let face = face_of(&faces, style)?;
         // One file may hold several faces (.ttc), so the index belongs to it.
-        db.with_face_data(face_of(&faces, style)?.id, |data, index| FontData { index, ..FontData::from_owned(data.to_vec()) })
+        let data = db.with_face_data(face.id, |data, index| FontData { index, ..FontData::from_owned(data.to_vec()) })?;
+        Some((data, Style::of(face.weight >= Weight::SEMIBOLD, face.style != fontdb::Style::Normal)))
     });
     data[0].is_some().then_some(data)
 }
 
 /// The bundled font: the regular face with the Nerd Fonts icons, the others as JetBrains made them.
-fn bundled_data() -> [Option<FontData>; 4] {
+fn bundled_data() -> [FontData; 4] {
     [
         &include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf")[..],
         &include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf")[..],
         &include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf")[..],
         &include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf")[..],
     ]
-    .map(|bytes| Some(FontData::from_static(bytes)))
+    .map(FontData::from_static)
 }
 
 /// Flint's fonts: the chosen family first (if one is picked and installed), then the bundled JetBrains Mono Nerd Font
 /// Mono, so every Nerd icon still renders one cell wide. The bundled font is also the interface's fallback.
-/// The other three styles start with their own face and go on like the regular one.
+/// The other three styles start with their own face and go on like the regular one. Before the bundled regular face comes
+/// the bundled one that looks like their own: many fonts lack Vietnamese letters, and in bold text those are bold too.
 pub fn definitions(family: &str, db: Option<&Database>) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
-    let bundled = "jetbrains-nerd-mono";
-    let mut add = |name: &str, data: FontData| {
+    let bundled = ["jetbrains-nerd-mono", "bundled-bold", "bundled-italic", "bundled-bold-italic"];
+    for (name, data) in bundled.iter().zip(bundled_data()) {
         defs.font_data.insert(name.to_string(), Arc::new(data));
-        name.to_string()
-    };
-    let chosen = (!family.is_empty() && family != BUNDLED).then(|| family_data(db?, family)).flatten();
-    let mut mono: Vec<String> = Vec::new();
-    let [regular, styled @ ..] = bundled_data();
-    let styled = match chosen {
-        Some([user, styled @ ..]) => {
-            mono.extend(user.map(|data| add("user-font", data)));
-            styled
+    }
+    // What comes before the bundled regular face: the chosen font's own faces, and the bundled one of the same style.
+    let mut first: [Vec<String>; 4] = [vec![], vec![bundled[1].into()], vec![bundled[2].into()], vec![bundled[3].into()]];
+    if let Some(faces) = (!family.is_empty() && family != BUNDLED).then(|| family_data(db?, family)).flatten() {
+        let names = ["user-font", "user-bold", "user-italic", "user-bold-italic"];
+        for (i, face) in faces.into_iter().enumerate() {
+            first[i] = first[0].clone();
+            if let Some((data, looks)) = face {
+                defs.font_data.insert(names[i].into(), Arc::new(data));
+                first[i].insert(0, names[i].into());
+                if i > 0 {
+                    first[i].push(bundled[looks as usize].into());
+                }
+            }
         }
-        None => styled,
-    };
-    mono.extend(regular.map(|data| add(bundled, data)));
-    let names = ["styled-bold", "styled-italic", "styled-bold-italic"];
-    let own: Vec<Option<String>> = names.iter().zip(styled).map(|(name, data)| data.map(|data| add(name, data))).collect();
+    }
+    let mut rest = vec![bundled[0].to_string()];
     // Glyphs the bundled font lacks (U+2387 ⎇, the branch sign Claude Code prints) come from a system
     // font when it is there; without one they show as boxes. The file is Apple's, read, not shipped.
     if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
-        let symbols = add("symbols-fallback", FontData::from_owned(bytes));
-        defs.families.entry(FontFamily::Proportional).or_default().push(symbols.clone());
-        mono.push(symbols);
+        defs.font_data.insert("symbols-fallback".into(), Arc::new(FontData::from_owned(bytes)));
+        defs.families.entry(FontFamily::Proportional).or_default().push("symbols-fallback".into());
+        rest.push("symbols-fallback".into());
     }
-    defs.families.entry(FontFamily::Monospace).or_default().splice(0..0, mono);
-    defs.families.entry(FontFamily::Proportional).or_default().push(bundled.into());
-    let stack = defs.families[&FontFamily::Monospace].clone();
-    for (style, own) in Style::ALL[1..].iter().zip(own) {
-        defs.families.insert(style.family(), own.into_iter().chain(stack.iter().cloned()).collect());
+    defs.families.entry(FontFamily::Proportional).or_default().push(bundled[0].into());
+    rest.extend(defs.families.remove(&FontFamily::Monospace).unwrap_or_default());
+    for (style, first) in Style::ALL.iter().zip(first) {
+        defs.families.insert(style.family(), first.into_iter().chain(rest.iter().cloned()).collect());
     }
     defs
 }
@@ -264,7 +269,7 @@ mod tests {
         let defs = definitions("", None);
         for style in &Style::ALL[1..] {
             let stack = &defs.families[&style.family()];
-            assert!(stack[0].starts_with("styled-"), "{stack:?}");
+            assert!(stack[0].starts_with("bundled-"), "{stack:?}");
             assert_eq!(stack[1], "jetbrains-nerd-mono");
             assert!(stack.iter().all(|name| defs.font_data.contains_key(name)));
         }
@@ -275,7 +280,7 @@ mod tests {
     #[test]
     fn the_chosen_family_brings_its_own_styles() {
         let mut db = Database::new();
-        for data in bundled_data().into_iter().flatten() {
+        for data in bundled_data() {
             db.load_font_data(data.font.into_owned());
         }
         // The three styled files call themselves "JetBrains Mono"; the regular one has the Nerd name.
@@ -292,6 +297,24 @@ mod tests {
 
         let defs = definitions("JetBrains Mono", Some(&db));
         assert_eq!(defs.families[&FontFamily::Monospace][..2], ["user-font", "jetbrains-nerd-mono"]);
-        assert_eq!(defs.families[&Style::Bold.family()][..3], ["styled-bold", "user-font", "jetbrains-nerd-mono"]);
+        assert_eq!(defs.families[&Style::Bold.family()][..4], ["user-bold", "user-font", "bundled-bold", "jetbrains-nerd-mono"]);
+    }
+
+    #[test]
+    fn a_letter_the_chosen_family_lacks_looks_like_the_others() {
+        // A family with a regular and a bold face only: its italic text is upright, and its bold italic just bold.
+        let mut db = Database::new();
+        for file in ["JetBrainsMono-Bold.ttf", "JetBrainsMono-Italic.ttf"] {
+            db.load_font_file(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts").join(file)).unwrap();
+        }
+        let italic = db.faces().find(|f| f.style != fontdb::Style::Normal).unwrap().clone();
+        db.remove_face(italic.id);
+        db.push_face_info(FaceInfo { style: fontdb::Style::Normal, ..italic });
+        let defs = definitions("JetBrains Mono", Some(&db));
+        let first = |style: Style| defs.families[&style.family()].iter().take_while(|name| *name != "jetbrains-nerd-mono").cloned().collect::<Vec<_>>();
+        assert_eq!(first(Style::Regular), ["user-font"]);
+        assert_eq!(first(Style::Bold), ["user-bold", "user-font", "bundled-bold"]);
+        assert_eq!(first(Style::Italic), ["user-font"]);
+        assert_eq!(first(Style::BoldItalic), ["user-bold-italic", "user-font", "bundled-bold"]);
     }
 }
