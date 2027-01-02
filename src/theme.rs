@@ -170,6 +170,12 @@ impl Palette {
     }
 }
 
+/// Faint text (SGR 2): half way between the text's colour and what is behind it, as in Ghostty.
+pub fn faint(text: Color32, behind: Color32) -> Color32 {
+    let half = |a: u8, b: u8| (a as u16 + b as u16).div_ceil(2) as u8;
+    Color32::from_rgb(half(text.r(), behind.r()), half(text.g(), behind.g()), half(text.b(), behind.b()))
+}
+
 /// `#rrggbb` (the `#` optional) to a colour.
 pub fn parse_hex(s: &str) -> Option<Color32> {
     let digits = s.trim().trim_start_matches('#');
@@ -210,4 +216,19 @@ fn named_index(n: NamedColor) -> Option<usize> {
         BrightWhite => 15,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faint_text_is_half_way_to_its_background() {
+        let (light, dark) = (Palette::new(false), Palette::new(true));
+        assert_eq!(hex_of(faint(light.text, light.pane_active)), "#8e8e8f");
+        assert_eq!(hex_of(faint(dark.text, dark.pane_active)), "#7f7f82");
+        // On a coloured cell it goes towards that colour, and text in the cell's own colour stays as it is.
+        assert_eq!(hex_of(faint(rgb(0xFFFFFF), rgb(0xFF0000))), "#ff8080");
+        assert_eq!(faint(rgb(0x123456), rgb(0x123456)), rgb(0x123456));
+    }
 }

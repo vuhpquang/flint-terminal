@@ -1834,7 +1834,8 @@ impl FlintApp {
             let show_cursor = is_focused && self.cursor_on();
             if let Some(pane) = self.panes.get_mut(id) {
                 pane.resize(cols, rows, (cell.x, cell.y));
-                render::draw_pane(&painter, pane, text_rect.min, &pal, font, cell, show_cursor);
+                let look = render::Look { pal: &pal, font, cell, paper: card_bg };
+                render::draw_pane(&painter, pane, text_rect.min, &look, show_cursor);
                 if pane.exited {
                     painter.text(
                         rect.left_bottom() + Vec2::new(14.0, -12.0),
@@ -1904,10 +1905,12 @@ impl FlintApp {
             if let Some((link, offset)) = hover_link {
                 let row = link.line.0 + offset as i32;
                 if row >= 0 {
-                    let y = text_rect.min.y + (row as f32 + 1.0) * cell.y - 1.0;
+                    // Where an underline of the text itself is, so a link that has one doesn't get two.
+                    let lines = render::Lines::new(&painter, font, cell);
+                    let y = text_rect.min.y + row as f32 * cell.y + lines.under;
                     let x0 = text_rect.min.x + link.start as f32 * cell.x;
                     let x1 = text_rect.min.x + link.end as f32 * cell.x;
-                    painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, pal.accent));
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + lines.thick)), 0.0, pal.accent);
                 }
                 if resp.clicked() && ctx.input(|i| i.modifiers.command) {
                     match link.action {

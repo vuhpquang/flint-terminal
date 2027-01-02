@@ -34,6 +34,86 @@ pub fn grid_fit(rect: Rect, cell: Vec2) -> (usize, usize) {
     (cols, rows)
 }
 
+/// How a pane is painted: its colours, its font, and the colour it is painted on (`paper`).
+pub struct Look<'a> {
+    pub pal: &'a Palette,
+    pub font: &'a FontId,
+    pub cell: Vec2,
+    pub paper: Color32,
+}
+
+/// Where a line under or through the text goes in a cell: its top and its thickness in points, on whole pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Lines {
+    pub thick: f32,
+    pub under: f32,
+    strike: f32,
+}
+
+impl Lines {
+    pub fn new(painter: &Painter, font: &FontId, cell: Vec2) -> Lines {
+        // egui keeps laid out text, so this is a lookup.
+        let letter = painter.layout_no_wrap("M".to_string(), font.clone(), Color32::WHITE);
+        let baseline = letter.rows.first().and_then(|r| r.glyphs.first()).map_or(cell.y * 0.78, |g| g.pos.y);
+        Lines::at(baseline, font.size, cell.y, painter.ctx().pixels_per_point())
+    }
+
+    fn at(baseline: f32, size: f32, height: f32, ppp: f32) -> Lines {
+        let px = |points: f32| (points * ppp).round() / ppp;
+        let thick = px(height / 20.0).max(1.0 / ppp);
+        Lines {
+            thick,
+            // A little under the letters, and never past the cell: the next row is painted over it.
+            under: (px(baseline) + px(height * 0.08).max(1.0 / ppp)).min(px(height) - thick),
+            strike: px(baseline - size * 0.3 - thick / 2.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Underline {
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl Underline {
+    fn of(flags: Flags) -> Option<Underline> {
+        if !flags.intersects(Flags::ALL_UNDERLINES) {
+            return None;
+        }
+        Some(if flags.contains(Flags::UNDERCURL) {
+            Underline::Curly
+        } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            Underline::Double
+        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+            Underline::Dotted
+        } else if flags.contains(Flags::DASHED_UNDERLINE) {
+            Underline::Dashed
+        } else {
+            Underline::Single
+        })
+    }
+}
+
+/// Cells next to each other with the same line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Span<T> {
+    from: usize,
+    to: usize,
+    what: T,
+}
+
+/// Adds a cell to the last span when it continues it.
+fn extend<T: PartialEq>(spans: &mut Vec<Span<T>>, col: usize, width: usize, what: T) {
+    match spans.last_mut() {
+        Some(last) if last.to == col && last.what == what => last.to += width,
+        _ => spans.push(Span { from: col, to: col + width, what }),
+    }
+}
+
 /// What a cached row depends on besides its own cells. A change here rebuilds every row.
 #[derive(PartialEq, Clone, Copy)]
 struct Key {
@@ -43,14 +123,22 @@ struct Key {
     dark: bool,
     font_px: u32,
     cell: (u32, u32),
+    /// Text is laid out on the pixels of one screen.
+    ppp: u32,
+    paper: Color32,
 }
 
 #[derive(Default, Clone)]
 struct RowPaint {
     /// Backgrounds, relative to the pane's text origin.
     bgs: Vec<(Rect, Color32)>,
+    /// Underlines, under the text: bars, and the points of a curly one.
+    unders: Vec<(Rect, Color32)>,
+    waves: Vec<(Vec<Pos2>, Stroke)>,
     /// Text runs, relative to the pane's text origin.
     texts: Vec<(Pos2, Arc<Galley>)>,
+    /// Lines through the text, over it.
+    strikes: Vec<(Rect, Color32)>,
     /// Powerline shapes drawn as geometry, so they fill their cell exactly.
     shapes: Vec<(Vec<Pos2>, Color32)>,
 }
@@ -92,7 +180,8 @@ pub struct PaintCache {
 
 /// Paint one pane's text grid. `origin` is the top-left of the text area.
 /// `show_cursor` is false for panes that are not focused, and during the off phase of the blink.
-pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette, font: &FontId, cell: Vec2, show_cursor: bool) {
+pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, look: &Look, show_cursor: bool) {
+    let (pal, font, cell) = (look.pal, look.font, look.cell);
     let (cols, rows) = (pane.cols, pane.rows);
     let mut term = pane.term.lock();
     let offset = term.grid().display_offset();
@@ -103,6 +192,8 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
         dark: pal.dark,
         font_px: font.size.to_bits(),
         cell: (cell.x.to_bits(), cell.y.to_bits()),
+        ppp: painter.ctx().pixels_per_point().to_bits(),
+        paper: look.paper,
     };
 
     let cache = &mut pane.paint;
@@ -131,7 +222,7 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
             let sig = row_signature(&term, r, offset, cols, pal, selection.as_ref());
             if sig != cache.sigs[r] {
                 cache.sigs[r] = sig;
-                cache.rows[r] = build_row(painter, &term, r, offset, cols, pal, font, cell, selection.as_ref());
+                cache.rows[r] = build_row(painter, &term, r, offset, cols, look, selection.as_ref());
             }
         }
     }
@@ -150,8 +241,17 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, pal: &Palette
         for (rect, color) in &row.bgs {
             painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
         }
+        for (rect, color) in &row.unders {
+            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
+        }
+        for (pts, stroke) in &row.waves {
+            painter.add(egui::Shape::line(pts.iter().map(|p| *p + origin.to_vec2()).collect(), *stroke));
+        }
         for (pos, galley) in &row.texts {
             painter.galley(origin + pos.to_vec2(), galley.clone(), pal.text);
+        }
+        for (rect, color) in &row.strikes {
+            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
         }
         for (pts, color) in &row.shapes {
             painter.add(egui::Shape::convex_polygon(pts.iter().map(|p| *p + origin.to_vec2()).collect(), *color, Stroke::NONE));
@@ -203,25 +303,28 @@ fn row_signature(term: &Term<Listener>, row: usize, offset: usize, cols: usize, 
         pal.resolve(c.fg).hash(&mut hasher);
         pal.resolve(c.bg).hash(&mut hasher);
         c.flags.bits().hash(&mut hasher);
+        if c.flags.intersects(Flags::ALL_UNDERLINES) {
+            c.underline_color().map(|color| pal.resolve(color)).hash(&mut hasher);
+        }
         selection.is_some_and(|s| s.contains(point)).hash(&mut hasher);
     }
     hasher.finish()
 }
 
-/// Lay out one viewport row: backgrounds per cell, text per run of same-coloured cells.
-#[allow(clippy::too_many_arguments)]
+/// Lay out one viewport row: backgrounds per cell, text per run of same-coloured cells, lines per span.
 fn build_row(
     painter: &Painter,
     term: &Term<Listener>,
     row: usize,
     offset: usize,
     cols: usize,
-    pal: &Palette,
-    font: &FontId,
-    cell: Vec2,
+    look: &Look,
     selection: Option<&SelectionRange>,
 ) -> RowPaint {
+    let (pal, font, cell) = (look.pal, look.font, look.cell);
     let mut out = RowPaint::default();
+    let mut unders: Vec<Span<(Underline, Color32)>> = Vec::new();
+    let mut strikes: Vec<Span<Color32>> = Vec::new();
     let line = Line(row as i32 - offset as i32);
     let grid = term.grid();
     let top_left = |col: usize| Pos2::new(col as f32 * cell.x, row as f32 * cell.y);
@@ -254,11 +357,30 @@ fn build_row(
             fg = bg.unwrap_or(pal.term_bg());
             bg = new_bg;
         }
+        if c.flags.contains(Flags::DIM) {
+            fg = crate::theme::faint(fg, bg.unwrap_or(look.paper));
+        }
         if selection.is_some_and(|s| s.contains(point)) {
             bg = Some(pal.selection);
         }
         if let Some(bg) = bg {
             out.bgs.push((cell_rect(Pos2::ZERO, row, col, width, cell), bg));
+        }
+
+        // Hidden text keeps its place and its background; copying it still works.
+        if c.flags.contains(Flags::HIDDEN) {
+            flush(&mut run, &mut out);
+            continue;
+        }
+        // A placeholder's underline colour is a number, not a line (see `kitty`).
+        if c.c != crate::kitty::PLACEHOLDER {
+            if let Some(kind) = Underline::of(c.flags) {
+                let color = c.underline_color().map_or(fg, |color| pal.resolve(color));
+                extend(&mut unders, col, width, (kind, color));
+            }
+            if c.flags.contains(Flags::STRIKEOUT) {
+                extend(&mut strikes, col, width, fg);
+            }
         }
 
         if let Some(outline) = powerline_shape(c.c, cell.x * width as f32, cell.y) {
@@ -289,7 +411,63 @@ fn build_row(
         }
     }
     flush(&mut run, &mut out);
+
+    if !unders.is_empty() || !strikes.is_empty() {
+        let lines = Lines::new(painter, font, cell);
+        let at = top_left(0);
+        for span in unders {
+            let (kind, color) = span.what;
+            let (x0, x1) = (span.from as f32 * cell.x, span.to as f32 * cell.x);
+            if kind == Underline::Curly {
+                let points = wave(x0, x1, cell, lines);
+                out.waves.push((points.into_iter().map(|p| p + at.to_vec2()).collect(), Stroke::new(lines.thick, color)));
+            } else {
+                out.unders.extend(bars(kind, x0, x1, cell, lines).into_iter().map(|r| (r.translate(at.to_vec2()), color)));
+            }
+        }
+        for span in strikes {
+            let rect = Rect::from_min_max(
+                Pos2::new(span.from as f32 * cell.x, lines.strike),
+                Pos2::new(span.to as f32 * cell.x, lines.strike + lines.thick),
+            );
+            out.strikes.push((rect.translate(at.to_vec2()), span.what));
+        }
+    }
     out
+}
+
+/// The bars of a straight underline from `x0` to `x1`, relative to the row's top left.
+fn bars(kind: Underline, x0: f32, x1: f32, cell: Vec2, lines: Lines) -> Vec<Rect> {
+    let bar = |from: f32, to: f32, top: f32| Rect::from_min_max(Pos2::new(from, top), Pos2::new(to, top + lines.thick));
+    // Dots and dashes are counted from the row's start, so they go on evenly from one span to the next.
+    let repeated = |pitch: f32, length: f32| {
+        let first = (x0 / pitch).round() as usize;
+        (first..).map(|i| i as f32 * pitch).take_while(|x| *x < x1 - 0.01).map(|x| bar(x, (x + length).min(x1), lines.under)).collect()
+    };
+    match kind {
+        Underline::Double => {
+            let second = (lines.under + 2.0 * lines.thick).min(cell.y - lines.thick);
+            vec![bar(x0, x1, second - 2.0 * lines.thick), bar(x0, x1, second)]
+        }
+        Underline::Dotted => repeated(2.0 * lines.thick, lines.thick),
+        Underline::Dashed => repeated(cell.x, cell.x * 0.6),
+        _ => vec![bar(x0, x1, lines.under)],
+    }
+}
+
+/// The points of a curly underline from `x0` to `x1`: one wave per cell, between the letters and the cell's bottom.
+fn wave(x0: f32, x1: f32, cell: Vec2, lines: Lines) -> Vec<Pos2> {
+    const STEPS: usize = 8;
+    let height = (cell.y - lines.under).min(4.0 * lines.thick);
+    let middle = cell.y - height / 2.0;
+    let swing = ((height - lines.thick) / 2.0).max(lines.thick / 2.0);
+    let steps = ((x1 - x0) / cell.x * STEPS as f32).round() as usize;
+    (0..=steps)
+        .map(|i| {
+            let x = x0 + i as f32 * cell.x / STEPS as f32;
+            Pos2::new(x, middle - swing * (x / cell.x * std::f32::consts::TAU).sin())
+        })
+        .collect()
 }
 
 /// Accent outline around the focused pane.
@@ -302,4 +480,70 @@ pub fn grid_point(pos: Pos2, origin: Pos2, cell: Vec2, cols: usize, rows: usize,
     let col = ((pos.x - origin.x) / cell.x).floor().clamp(0.0, (cols - 1) as f32) as usize;
     let row = ((pos.y - origin.y) / cell.y).floor().clamp(0.0, (rows - 1) as f32) as i32;
     Point::new(Line(row - display_offset as i32), Column(col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 13 pt text in a 7.8 by 17 pt cell, on a 1x and on a 2x screen.
+    const CELL: Vec2 = Vec2::new(7.8, 17.0);
+
+    #[test]
+    fn lines_sit_on_whole_pixels_inside_the_cell() {
+        assert_eq!(Lines::at(13.0, 13.0, 17.0, 1.0), Lines { thick: 1.0, under: 14.0, strike: 9.0 });
+        assert_eq!(Lines::at(13.0, 13.0, 17.0, 2.0), Lines { thick: 1.0, under: 14.5, strike: 8.5 });
+        for (size, ppp) in [(6.0, 1.0), (8.0, 1.0), (13.0, 1.5), (24.0, 2.0), (40.0, 1.0)] {
+            let (baseline, height) = ((size * 1.02_f32).round(), (size * 1.32_f32).round());
+            let lines = Lines::at(baseline, size, height, ppp);
+            for edge in [lines.thick, lines.under, lines.strike] {
+                assert!(((edge * ppp).round() - edge * ppp).abs() < 0.001, "{edge} at {ppp}x");
+            }
+            let all = [Underline::Single, Underline::Double, Underline::Dotted, Underline::Dashed];
+            for bar in all.iter().flat_map(|kind| bars(*kind, 0.0, 3.0 * CELL.x, Vec2::new(CELL.x, height), lines)) {
+                assert!(bar.top() > lines.strike && bar.bottom() <= height + 0.001, "{bar:?} of {height} at size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_line_is_two_and_dots_go_on_from_span_to_span() {
+        let lines = Lines::at(13.0, 13.0, 17.0, 1.0);
+        let tops: Vec<f32> = bars(Underline::Double, 0.0, 20.0, CELL, lines).iter().map(|r| r.top()).collect();
+        assert_eq!(tops, [14.0, 16.0]);
+        // Two words in different colours, side by side: the same dots as one span.
+        let dots = |from: f32, to: f32| bars(Underline::Dotted, from, to, CELL, lines).iter().map(|r| r.left()).collect::<Vec<_>>();
+        assert_eq!([dots(0.0, 2.0 * CELL.x), dots(2.0 * CELL.x, 5.0 * CELL.x)].concat(), dots(0.0, 5.0 * CELL.x));
+    }
+
+    #[test]
+    fn a_wave_stays_between_the_letters_and_the_next_row() {
+        for ppp in [1.0, 2.0] {
+            let lines = Lines::at(13.0, 13.0, 17.0, ppp);
+            let points = wave(CELL.x, 4.0 * CELL.x, CELL, lines);
+            assert_eq!((points[0].x, points.last().unwrap().x), (CELL.x, 4.0 * CELL.x));
+            let half = lines.thick / 2.0;
+            assert!(points.iter().all(|p| p.y - half >= 13.0 - 0.001 && p.y + half <= CELL.y + 0.001), "{points:?}");
+        }
+    }
+
+    #[test]
+    fn cells_with_the_same_line_are_one_span() {
+        let mut spans = Vec::new();
+        for (col, width, what) in [(2, 1, 'a'), (3, 2, 'a'), (5, 1, 'b'), (7, 1, 'b')] {
+            extend(&mut spans, col, width, what);
+        }
+        let found: Vec<(usize, usize, char)> = spans.iter().map(|s| (s.from, s.to, s.what)).collect();
+        assert_eq!(found, [(2, 5, 'a'), (5, 6, 'b'), (7, 8, 'b')]);
+    }
+
+    #[test]
+    fn the_kind_of_underline_is_read_from_the_cell() {
+        assert_eq!(Underline::of(Flags::BOLD | Flags::STRIKEOUT), None);
+        assert_eq!(Underline::of(Flags::UNDERLINE | Flags::BOLD), Some(Underline::Single));
+        assert_eq!(Underline::of(Flags::DOUBLE_UNDERLINE), Some(Underline::Double));
+        assert_eq!(Underline::of(Flags::UNDERCURL), Some(Underline::Curly));
+        assert_eq!(Underline::of(Flags::DOTTED_UNDERLINE), Some(Underline::Dotted));
+        assert_eq!(Underline::of(Flags::DASHED_UNDERLINE), Some(Underline::Dashed));
+    }
 }
