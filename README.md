@@ -10,6 +10,7 @@ A minimal, fast terminal. Vertical tabs, split panes, and a red dot when a tab n
   another tab. ⌘J jumps to the next one.
 - **Light and dark themes**, or follow the system.
 - **Copy and paste** with the usual shortcuts; mouse selection; scrollback.
+- **Text as programs mean it**: bold, italic, faint, five kinds of underline, strikethrough.
 - **Pictures** from programs that use the kitty graphics protocol, such as Claude Code (macOS and Linux).
 
 | Shortcut | Action |

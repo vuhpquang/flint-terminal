@@ -23,7 +23,9 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
   target/debug/flint` saves the window after 4 s and quits. Add `FLINT_SHOW_SETTINGS=1 FLINT_SETTINGS_PAGE=about`, `FLINT_SHOW_UPDATE=1`,
   `FLINT_SHOW_WHATS_NEW=1`, `FLINT_SHOW_QUIT=1`; light or dark is `{"theme":"dark"}` in that folder's `settings.json`.
   `FLINT_SNAPSHOT_AFTER=secs` waits longer. Debug builds also type and click: `FLINT_TEST_TYPE="3:ls\r|5:\e"`,
-  `FLINT_TEST_CLICK="4:900,500"` (several with `|`). The What's New card: `{"last_version":"1.0.0"}` and no `whats-new` file.
+  `FLINT_TEST_CLICK="4:900,500"` and `FLINT_TEST_MOVE="3:900,500"` (several with `|`; a double click is two). `FLINT_TEST_SCALE=1` draws as on
+  a screen without Retina: look at thin lines there too. A snapshot can't show the mouse pointer, so its name is printed to stderr.
+  The What's New card: `{"last_version":"1.0.0"}` and no `whats-new` file.
 - An update for real, without a release: two debug builds in signed bundles with different versions, and a local server that
   answers like GitHub's API (`FLINT_TEST_FEED=http://127.0.0.1:port`, debug builds only). Start the copy with `open -n -g --env …`
   (snapshot variables too, so that nothing shows), never the installed one, and always with its own `FLINT_CONFIG_DIR`.
@@ -45,8 +47,10 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - `src/widgets.rs` — Flint's own controls. `row` takes a title and at most one sentence behind an (i); `row_detail` has a second line, for data only.
 - `src/pane.rs` — one terminal: shell on a PTY, events forwarded to the UI thread.
 - `src/layout.rs` — split tree of a tab (pure, unit-tested).
-- `src/render.rs` — paints the cell grid; text in runs of same-style cells.
-- `src/kitty.rs` — pictures (kitty graphics protocol): `Filter` takes APC sequences out of the PTY stream, `Store` holds images and placements, `draw` paints them.
+- `src/render.rs` — paints the cell grid; text in runs of same-style cells, underlines and strikethrough as quads on whole pixels (`Lines`).
+- `src/fonts.rs` — the terminal font in four styles (`Faces`): the bundled one, or the faces of the family chosen in Settings.
+- `src/pointer.rs` — which mouse pointer a pane shows, and the one its program asked for with OSC 22 (pure, unit-tested).
+- `src/kitty.rs` — pictures (kitty graphics protocol): `Filter` takes APC sequences out of the PTY stream (and reads OSC 22 on the way, leaving it in), `Store` holds images and placements, `draw` paints them.
 - `src/keys.rs` — egui key → terminal bytes (pure, unit-tested).
 - `src/theme.rs` — the two palettes (light, dark) and the ANSI colours.
 - `src/settings.rs` — JSON settings in the config folder (`~/Library/Application Support/Flint`).
@@ -93,6 +97,11 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - egui moves its keyboard focus with Tab, also when the terminal got that key, and then the shell gets nothing any more.
   `handle_text_input` stops that (`keep_focus_off_widgets`); a new floating control must not need the focus while the terminal has it.
 - Code that reads the mouse from `ctx.input` and not from a `Response` sees clicks on dialogs too: check `covered` in `central_ui`.
+- The pointer over a terminal is set in one place, in `central_ui`. What a program asked for is dropped when it ends, resets the terminal
+  or gives the mouse back. Windows has no `Filter`, so no OSC 22. Claude Code sends OSC 22 only in answer to mouse moves (mode 1003).
+- Rows are kept painted (`RowPaint`): what changes their look must be in `Key` or `row_signature`, or set `paint.invalidate`.
+- A style's letters must fill the same cell as the regular ones; `Faces::new` checks and falls back to the regular face.
+- egui draws a rectangle under 2 px as a soft line, and a 1 px dot as nothing: thin lines go through `paint_bars`.
 - The kitty protocol is on (`kitty_keyboard`): `keys::kitty_bytes` answers only while a program has asked for it.
 - Don't kill processes by pattern (`pkill -f`, `killall`): stop the PID you started.
 

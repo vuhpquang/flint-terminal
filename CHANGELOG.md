@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- Faint text looks faint: Claude Code's suggested prompt is grey now, so it no longer looks like something you typed.
+- Bold and italic text is shown in bold and italic, with your own font's faces if you chose another font in Settings.
+- Underlines (single, double, curly, dotted and dashed, in their own color), strikethrough and hidden text are drawn.
+- The mouse pointer is an I-beam over text, and an arrow while a program uses the mouse. Hold Shift to select there, and the I-beam is back.
+- On macOS and Linux a program can choose the pointer, such as a hand over a button. Programs also hear about the mouse moving when they ask for it, so buttons light up under it in Claude Code.
+- With a shell set in Settings, the sidebar names the program that runs, and closing its tab asks first.
+- A window moved to a screen with another resolution draws its text again, sharp.
+
 ## 1.2.0
 
 - What's New opens by itself once after an update, in a corner of the window. It takes no keys, so you can keep typing.
