@@ -241,18 +241,14 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, look: &Look, 
         for (rect, color) in &row.bgs {
             painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
         }
-        for (rect, color) in &row.unders {
-            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
-        }
+        paint_bars(painter, &row.unders, origin);
         for (pts, stroke) in &row.waves {
             painter.add(egui::Shape::line(pts.iter().map(|p| *p + origin.to_vec2()).collect(), *stroke));
         }
         for (pos, galley) in &row.texts {
             painter.galley(origin + pos.to_vec2(), galley.clone(), pal.text);
         }
-        for (rect, color) in &row.strikes {
-            painter.rect_filled(rect.translate(origin.to_vec2()), 0.0, *color);
-        }
+        paint_bars(painter, &row.strikes, origin);
         for (pts, color) in &row.shapes {
             painter.add(egui::Shape::convex_polygon(pts.iter().map(|p| *p + origin.to_vec2()).collect(), *color, Stroke::NONE));
         }
@@ -279,6 +275,19 @@ pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, look: &Look, 
             };
         }
     }
+}
+
+/// Paints the lines of a row as plain quads: egui makes a soft line of a rectangle this thin, and nothing at all of
+/// one as small as a dot on a 1x screen.
+fn paint_bars(painter: &Painter, bars: &[(Rect, Color32)], origin: Pos2) {
+    if bars.is_empty() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for (rect, color) in bars {
+        mesh.add_colored_rect(rect.translate(origin.to_vec2()), *color);
+    }
+    painter.add(mesh);
 }
 
 /// Rectangle of one cell, in screen space.
