@@ -12,6 +12,7 @@
 - With a shell set in Settings, the sidebar names the program that runs, and closing its tab asks first.
 - Switching between light and dark no longer scrambles text that is already on the screen, and the first lines after a start in the light theme are no longer garbled.
 - A window moved to a screen with another resolution draws its text again, sharp.
+- Windows: Flint no longer needs Microsoft's Visual C++ package to start.
 
 ## 1.2.0
 

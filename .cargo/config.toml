@@ -1,0 +1,4 @@
+# Windows: put Microsoft's C runtime inside flint.exe. Without this it needs VCRUNTIME140.dll, which comes with the Visual C++
+# package and not with Windows, so Flint would not start on a computer that never had it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
