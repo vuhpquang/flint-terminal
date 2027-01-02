@@ -5,7 +5,7 @@ split panes, and a red dot for tabs that need attention. Built for running Claud
 shells. Repo `vuhpquang/flint-terminal` (public), branch `main` (= release branch). Bundle id
 `com.vuhpquang.flint`. The hub is `software-team`; this repo is a submodule of it.
 
-Decisions: `docs/` is not used yet. The UI was settled on a Claude artifact (hub rule `design.md`).
+Asked for, not started: `docs/backlog.md`. The UI was settled on a Claude artifact (hub rule `design.md`).
 Features deliberately left out of v0.1: workspaces, pinned tabs, tab search, SuperNode, Process
 Monitor, Agent Monitor. Do not add them without the owner asking.
 
