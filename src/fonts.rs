@@ -1,17 +1,82 @@
-//! Fonts on this Mac: the monospace families installed in the system folders, and the bytes of one.
+//! Fonts: the terminal's font in its four styles, and the monospace families installed on this computer.
+
+use std::sync::Arc;
+
+use egui::{FontData, FontDefinitions, FontFamily, FontId, Vec2};
+use fontdb::{Database, FaceInfo, Weight};
 
 /// The bundled font. It is also the fallback for icons, whatever font is chosen.
 pub const BUNDLED: &str = "JetBrains Mono Nerd Font Mono";
 
+/// How a run of text is set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl Style {
+    const ALL: [Style; 4] = [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic];
+
+    pub fn of(bold: bool, italic: bool) -> Style {
+        match (bold, italic) {
+            (false, false) => Style::Regular,
+            (true, false) => Style::Bold,
+            (false, true) => Style::Italic,
+            (true, true) => Style::BoldItalic,
+        }
+    }
+
+    /// The name egui knows this style of the terminal font by.
+    fn family(self) -> FontFamily {
+        match self {
+            Style::Regular => FontFamily::Monospace,
+            Style::Bold => FontFamily::Name("terminal-bold".into()),
+            Style::Italic => FontFamily::Name("terminal-italic".into()),
+            Style::BoldItalic => FontFamily::Name("terminal-bold-italic".into()),
+        }
+    }
+}
+
+/// The terminal's font at one size. All four styles fill the same cell.
+pub struct Faces {
+    fonts: [FontId; 4],
+    pub cell: Vec2,
+}
+
+impl Faces {
+    pub fn new(ctx: &egui::Context, size: f32) -> Faces {
+        let regular = FontId::monospace(size);
+        let cell = crate::render::cell_size(ctx, &regular);
+        // A family whose bold is wider than its regular would push the text out of the grid: it stays regular.
+        let fits = |font: &FontId| ctx.fonts_mut(|f| ['M', 'i'].iter().all(|c| (f.glyph_width(font, *c) - cell.x).abs() < 0.001));
+        let fonts = Style::ALL.map(|style| {
+            let font = FontId::new(size, style.family());
+            if fits(&font) { font } else { regular.clone() }
+        });
+        Faces { fonts, cell }
+    }
+
+    pub fn regular(&self) -> &FontId {
+        self.get(Style::Regular)
+    }
+
+    pub fn get(&self, style: Style) -> &FontId {
+        &self.fonts[style as usize]
+    }
+}
+
 /// Installed fonts, read once from the system font folders.
-pub fn load_database() -> fontdb::Database {
-    let mut db = fontdb::Database::new();
+pub fn load_database() -> Database {
+    let mut db = Database::new();
     db.load_system_fonts();
     db
 }
 
 /// Family names of the monospace fonts, sorted, without duplicates.
-pub fn monospace_families(db: &fontdb::Database) -> Vec<String> {
+pub fn monospace_families(db: &Database) -> Vec<String> {
     let mut names: Vec<String> = db
         .faces()
         .filter(|f| f.monospaced)
@@ -22,15 +87,170 @@ pub fn monospace_families(db: &fontdb::Database) -> Vec<String> {
     names
 }
 
-/// The bytes of the regular face of a family, if it is installed.
-pub fn family_bytes(db: &fontdb::Database, family: &str) -> Option<Vec<u8>> {
-    let faces: Vec<&fontdb::FaceInfo> = db
-        .faces()
-        .filter(|f| f.families.iter().any(|(name, _)| name == family))
-        .collect();
-    let face = faces
+/// The face of a family for a style, if the family has one. Any face will do for the regular one; bold italic is
+/// the bold or the italic face in a family without its own.
+fn face_of<'a>(faces: &[&'a FaceInfo], style: Style) -> Option<&'a FaceInfo> {
+    let (bold, italic) = (matches!(style, Style::Bold | Style::BoldItalic), matches!(style, Style::Italic | Style::BoldItalic));
+    let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
+    let found = faces
         .iter()
-        .find(|f| f.weight == fontdb::Weight::NORMAL && f.style == fontdb::Style::Normal)
-        .or_else(|| faces.first())?;
-    db.with_face_data(face.id, |data, _index| data.to_vec())
+        .filter(|f| (f.style != fontdb::Style::Normal) == italic && (f.weight >= Weight::SEMIBOLD) == bold)
+        .min_by_key(|f| (f.stretch != fontdb::Stretch::Normal, f.weight.0.abs_diff(weight.0)))
+        .copied();
+    match style {
+        Style::Regular => found.or(faces.first().copied()),
+        Style::BoldItalic => found.or_else(|| face_of(faces, Style::Bold)).or_else(|| face_of(faces, Style::Italic)),
+        _ => found,
+    }
+}
+
+/// The font files of an installed family, in the order of `Style::ALL`. None when the family isn't installed.
+fn family_data(db: &Database, family: &str) -> Option<[Option<FontData>; 4]> {
+    let faces: Vec<&FaceInfo> = db.faces().filter(|f| f.families.iter().any(|(name, _)| name == family)).collect();
+    let data = Style::ALL.map(|style| {
+        // One file may hold several faces (.ttc), so the index belongs to it.
+        db.with_face_data(face_of(&faces, style)?.id, |data, index| FontData { index, ..FontData::from_owned(data.to_vec()) })
+    });
+    data[0].is_some().then_some(data)
+}
+
+/// The bundled font: the regular face with the Nerd Fonts icons, the others as JetBrains made them.
+fn bundled_data() -> [Option<FontData>; 4] {
+    [
+        &include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf")[..],
+        &include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf")[..],
+        &include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf")[..],
+        &include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf")[..],
+    ]
+    .map(|bytes| Some(FontData::from_static(bytes)))
+}
+
+/// Flint's fonts: the chosen family first (if one is picked and installed), then the bundled JetBrains Mono Nerd Font
+/// Mono, so every Nerd icon still renders one cell wide. The bundled font is also the interface's fallback.
+/// The other three styles start with their own face and go on like the regular one.
+pub fn definitions(family: &str, db: Option<&Database>) -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    let bundled = "jetbrains-nerd-mono";
+    let mut add = |name: &str, data: FontData| {
+        defs.font_data.insert(name.to_string(), Arc::new(data));
+        name.to_string()
+    };
+    let chosen = (!family.is_empty() && family != BUNDLED).then(|| family_data(db?, family)).flatten();
+    let mut mono: Vec<String> = Vec::new();
+    let [regular, styled @ ..] = bundled_data();
+    let styled = match chosen {
+        Some([user, styled @ ..]) => {
+            mono.extend(user.map(|data| add("user-font", data)));
+            styled
+        }
+        None => styled,
+    };
+    mono.extend(regular.map(|data| add(bundled, data)));
+    let names = ["styled-bold", "styled-italic", "styled-bold-italic"];
+    let own: Vec<Option<String>> = names.iter().zip(styled).map(|(name, data)| data.map(|data| add(name, data))).collect();
+    // Glyphs the bundled font lacks (U+2387 ⎇, the branch sign Claude Code prints) come from a system
+    // font when it is there; without one they show as boxes. The file is Apple's, read, not shipped.
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        let symbols = add("symbols-fallback", FontData::from_owned(bytes));
+        defs.families.entry(FontFamily::Proportional).or_default().push(symbols.clone());
+        mono.push(symbols);
+    }
+    defs.families.entry(FontFamily::Monospace).or_default().splice(0..0, mono);
+    defs.families.entry(FontFamily::Proportional).or_default().push(bundled.into());
+    let stack = defs.families[&FontFamily::Monospace].clone();
+    for (style, own) in Style::ALL[1..].iter().zip(own) {
+        defs.families.insert(style.family(), own.into_iter().chain(stack.iter().cloned()).collect());
+    }
+    defs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of egui with Flint's fonts, as `f` sees it.
+    fn with_fonts<T>(defs: FontDefinitions, ppp: f32, f: impl Fn(&egui::Context) -> T) -> T {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        ctx.set_pixels_per_point(ppp);
+        let mut out = None;
+        // The fonts and the scale are in use from the second frame.
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| out = Some(f(ctx)));
+        }
+        out.unwrap()
+    }
+
+    #[test]
+    fn all_four_styles_fill_the_same_cells() {
+        let text = "Hello, Flint 0123 iiiii WWWWW |||||".replace(' ', "x");
+        for ppp in [1.0, 2.0] {
+            with_fonts(definitions("", None), ppp, |ctx| {
+                for size in [10.0, 13.0, 14.0, 20.0] {
+                    let faces = Faces::new(ctx, size);
+                    let set = |style| ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), faces.get(style).clone(), egui::Color32::WHITE));
+                    let regular = set(Style::Regular);
+                    for style in Style::ALL {
+                        assert_eq!(faces.get(style).family, style.family(), "{style:?} is set in its own face");
+                        let galley = set(style);
+                        assert_eq!(galley.size(), regular.size());
+                        for (i, (glyph, regular)) in galley.rows[0].glyphs.iter().zip(&regular.rows[0].glyphs).enumerate() {
+                            assert!((glyph.advance_width - faces.cell.x).abs() < 0.001, "{style:?} {size} pt, {}", glyph.chr);
+                            // Letter by letter in the same place, across and on the same baseline.
+                            assert_eq!(glyph.pos, regular.pos, "{style:?} {size} pt at {ppp}x, letter {i}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_style_that_would_break_the_grid_stays_regular() {
+        // A "bold" set in egui's proportional font: wider and narrower letters than the cell.
+        let mut defs = definitions("", None);
+        let wide = defs.families[&FontFamily::Proportional].clone();
+        defs.families.insert(Style::Bold.family(), wide);
+        with_fonts(defs, 1.0, |ctx| {
+            let faces = Faces::new(ctx, 13.0);
+            assert_eq!(faces.get(Style::Bold), faces.regular());
+            assert_eq!(faces.get(Style::Italic).family, Style::Italic.family());
+        });
+    }
+
+    #[test]
+    fn icons_in_bold_come_from_the_regular_face() {
+        let defs = definitions("", None);
+        for style in &Style::ALL[1..] {
+            let stack = &defs.families[&style.family()];
+            assert!(stack[0].starts_with("styled-"), "{stack:?}");
+            assert_eq!(stack[1], "jetbrains-nerd-mono");
+            assert!(stack.iter().all(|name| defs.font_data.contains_key(name)));
+        }
+        // A family that isn't installed: the bundled font in all four styles.
+        assert_eq!(definitions("No Such Font", Some(&Database::new())).families, defs.families);
+    }
+
+    #[test]
+    fn the_chosen_family_brings_its_own_styles() {
+        let mut db = Database::new();
+        for data in bundled_data().into_iter().flatten() {
+            db.load_font_data(data.font.into_owned());
+        }
+        // The three styled files call themselves "JetBrains Mono"; the regular one has the Nerd name.
+        let faces: Vec<&FaceInfo> = db.faces().filter(|f| f.families.iter().any(|(name, _)| name == "JetBrains Mono")).collect();
+        let found = |style| face_of(&faces, style).map(|f| (f.weight.0, f.style));
+        assert_eq!(found(Style::Bold), Some((700, fontdb::Style::Normal)));
+        assert_eq!(found(Style::Italic), Some((400, fontdb::Style::Italic)));
+        assert_eq!(found(Style::BoldItalic), Some((700, fontdb::Style::Italic)));
+        // No bold italic: the bold one. No bold at all: none, so the text stays regular.
+        let without: Vec<&FaceInfo> = faces.iter().copied().filter(|f| f.weight.0 == 400 || f.style == fontdb::Style::Normal).collect();
+        assert_eq!(face_of(&without, Style::BoldItalic).map(|f| f.style), Some(fontdb::Style::Normal));
+        let italic: Vec<&FaceInfo> = faces.iter().copied().filter(|f| f.weight.0 == 400).collect();
+        assert!(face_of(&italic, Style::Bold).is_none());
+
+        let defs = definitions("JetBrains Mono", Some(&db));
+        assert_eq!(defs.families[&FontFamily::Monospace][..2], ["user-font", "jetbrains-nerd-mono"]);
+        assert_eq!(defs.families[&Style::Bold.family()][..3], ["styled-bold", "user-font", "jetbrains-nerd-mono"]);
+    }
 }

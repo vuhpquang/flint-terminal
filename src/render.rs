@@ -15,6 +15,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use alacritty_terminal::Term;
 use egui::{Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2};
 
+use crate::fonts::{Faces, Style};
 use crate::pane::{Listener, Pane};
 use crate::theme::Palette;
 
@@ -37,8 +38,7 @@ pub fn grid_fit(rect: Rect, cell: Vec2) -> (usize, usize) {
 /// How a pane is painted: its colours, its font, and the colour it is painted on (`paper`).
 pub struct Look<'a> {
     pub pal: &'a Palette,
-    pub font: &'a FontId,
-    pub cell: Vec2,
+    pub faces: &'a Faces,
     pub paper: Color32,
 }
 
@@ -181,7 +181,7 @@ pub struct PaintCache {
 /// Paint one pane's text grid. `origin` is the top-left of the text area.
 /// `show_cursor` is false for panes that are not focused, and during the off phase of the blink.
 pub fn draw_pane(painter: &Painter, pane: &mut Pane, origin: Pos2, look: &Look, show_cursor: bool) {
-    let (pal, font, cell) = (look.pal, look.font, look.cell);
+    let (pal, font, cell) = (look.pal, look.faces.regular(), look.faces.cell);
     let (cols, rows) = (pane.cols, pane.rows);
     let mut term = pane.term.lock();
     let offset = term.grid().display_offset();
@@ -320,7 +320,16 @@ fn row_signature(term: &Term<Listener>, row: usize, offset: usize, cols: usize, 
     hasher.finish()
 }
 
-/// Lay out one viewport row: backgrounds per cell, text per run of same-coloured cells, lines per span.
+/// Cells next to each other that are laid out as one piece of text.
+struct Run {
+    from: usize,
+    cells: usize,
+    text: String,
+    fg: Color32,
+    style: Style,
+}
+
+/// Lay out one viewport row: backgrounds per cell, text per run of same-style cells, lines per span.
 fn build_row(
     painter: &Painter,
     term: &Term<Listener>,
@@ -330,7 +339,7 @@ fn build_row(
     look: &Look,
     selection: Option<&SelectionRange>,
 ) -> RowPaint {
-    let (pal, font, cell) = (look.pal, look.font, look.cell);
+    let (pal, cell) = (look.pal, look.faces.cell);
     let mut out = RowPaint::default();
     let mut unders: Vec<Span<(Underline, Color32)>> = Vec::new();
     let mut strikes: Vec<Span<Color32>> = Vec::new();
@@ -338,12 +347,11 @@ fn build_row(
     let grid = term.grid();
     let top_left = |col: usize| Pos2::new(col as f32 * cell.x, row as f32 * cell.y);
 
-    // A run: start column, text, colour, and how many cells it covers.
-    let mut run: Option<(usize, String, Color32, usize)> = None;
-    let flush = |run: &mut Option<(usize, String, Color32, usize)>, out: &mut RowPaint| {
-        if let Some((col, text, fg, _)) = run.take() {
-            let galley = painter.layout_no_wrap(text, font.clone(), fg);
-            out.texts.push((top_left(col), galley));
+    let mut run: Option<Run> = None;
+    let flush = |run: &mut Option<Run>, out: &mut RowPaint| {
+        if let Some(run) = run.take() {
+            let galley = painter.layout_no_wrap(run.text, look.faces.get(run.style).clone(), run.fg);
+            out.texts.push((top_left(run.from), galley));
         }
     };
 
@@ -404,16 +412,14 @@ fn build_row(
             flush(&mut run, &mut out);
             continue;
         }
-        let continues = run
-            .as_ref()
-            .is_some_and(|(start, _, color, n)| *color == fg && start + n == col);
-        if !continues {
+        let style = Style::of(c.flags.contains(Flags::BOLD), c.flags.contains(Flags::ITALIC));
+        if !run.as_ref().is_some_and(|r| r.fg == fg && r.style == style && r.from + r.cells == col) {
             flush(&mut run, &mut out);
-            run = Some((col, String::new(), fg, 0));
+            run = Some(Run { from: col, cells: 0, text: String::new(), fg, style });
         }
-        if let Some((_, text, _, n)) = run.as_mut() {
-            text.push(c.c);
-            *n += width;
+        if let Some(run) = run.as_mut() {
+            run.text.push(c.c);
+            run.cells += width;
         }
         if wide {
             flush(&mut run, &mut out);
@@ -422,7 +428,7 @@ fn build_row(
     flush(&mut run, &mut out);
 
     if !unders.is_empty() || !strikes.is_empty() {
-        let lines = Lines::new(painter, font, cell);
+        let lines = Lines::new(painter, look.faces.regular(), cell);
         let at = top_left(0);
         for span in unders {
             let (kind, color) = span.what;

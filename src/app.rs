@@ -385,7 +385,7 @@ impl FlintApp {
         if !app.settings.font_family.is_empty() && app.settings.font_family != fonts::BUNDLED {
             app.font_db = Some(fonts::load_database());
         }
-        install_fonts(&cc.egui_ctx, &app.settings.font_family, app.font_db.as_ref());
+        cc.egui_ctx.set_fonts(fonts::definitions(&app.settings.font_family, app.font_db.as_ref()));
         crate::util::set_secure_input(app.settings.secure_input);
         crate::profile::mark(process_start, "fonts_installed");
         match (app.ephemeral, Session::load()) {
@@ -1786,8 +1786,9 @@ impl FlintApp {
         pane.write(b"\x0c");
     }
 
-    fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cell: Vec2, font: &FontId) {
+    fn central_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, faces: &fonts::Faces) {
         let pal = self.pal;
+        let (font, cell) = (faces.regular(), faces.cell);
         let tab_index = self.active;
         let full = ui.available_rect_before_wrap();
         let area = full.shrink(PAD);
@@ -1834,7 +1835,7 @@ impl FlintApp {
             let show_cursor = is_focused && self.cursor_on();
             if let Some(pane) = self.panes.get_mut(id) {
                 pane.resize(cols, rows, (cell.x, cell.y));
-                let look = render::Look { pal: &pal, font, cell, paper: card_bg };
+                let look = render::Look { pal: &pal, faces, paper: card_bg };
                 render::draw_pane(&painter, pane, text_rect.min, &look, show_cursor);
                 if pane.exited {
                     painter.text(
@@ -2130,7 +2131,9 @@ impl FlintApp {
             if self.font_db.is_none() && self.settings.font_family != fonts::BUNDLED && !self.settings.font_family.is_empty() {
                 self.font_db = Some(fonts::load_database());
             }
-            install_fonts(ctx, &self.settings.font_family, self.font_db.as_ref());
+            ctx.set_fonts(fonts::definitions(&self.settings.font_family, self.font_db.as_ref()));
+            // Painted rows point into the old fonts' texture.
+            self.panes.values_mut().for_each(|p| p.paint.invalidate = true);
             changed = true;
         }
         if changed {
@@ -3022,9 +3025,14 @@ impl eframe::App for FlintApp {
             ctx.set_visuals(themed_visuals(dark, &pal));
         }
 
-        let font = FontId::monospace(self.settings.font_size);
-        let cell = render::cell_size(ctx, &font);
+        let faces = fonts::Faces::new(ctx, self.settings.font_size);
 
+        // Testing aid: FLINT_TEST_SCALE=1 draws as on a screen without Retina.
+        if cfg!(debug_assertions) {
+            if let Some(ppp) = std::env::var("FLINT_TEST_SCALE").ok().and_then(|v| v.parse().ok()) {
+                ctx.set_pixels_per_point(ppp);
+            }
+        }
         self.sync_visibility();
         self.start_pending(ctx);
         self.refill_warm(ctx);
@@ -3076,7 +3084,7 @@ impl eframe::App for FlintApp {
                 if self.tabs.is_empty() {
                     return;
                 }
-                self.central_ui(ui, ctx, cell, &font);
+                self.central_ui(ui, ctx, &faces);
             });
 
         // Closing the window (red button, or Quit with ⌘Q) asks first.
@@ -3156,38 +3164,6 @@ fn themed_visuals(dark: bool, pal: &Palette) -> egui::Visuals {
     v.widgets.hovered.bg_fill = pal.hover;
     v.widgets.active.bg_fill = pal.selected;
     v
-}
-
-/// The terminal font: the chosen family first (if one is picked and installed), then the bundled
-/// JetBrains Mono Nerd Font Mono, so every Nerd icon still renders one cell wide. The bundled font
-/// is also the interface's fallback.
-fn install_fonts(ctx: &egui::Context, family: &str, db: Option<&fontdb::Database>) {
-    let mut fonts_def = egui::FontDefinitions::default();
-    let bundled = "jetbrains-nerd-mono";
-    fonts_def.font_data.insert(
-        bundled.into(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"))),
-    );
-    let mut mono: Vec<String> = Vec::new();
-    let chosen = (!family.is_empty() && family != fonts::BUNDLED)
-        .then(|| db.and_then(|db| fonts::family_bytes(db, family)))
-        .flatten();
-    if let Some(bytes) = chosen {
-        fonts_def.font_data.insert("user-font".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        mono.push("user-font".into());
-    }
-    mono.push(bundled.into());
-    // Glyphs the bundled font lacks (U+2387 ⎇, the branch sign Claude Code prints) come from a system
-    // font when it is there; without one they show as boxes. The file is Apple's, read, not shipped.
-    let symbols = "symbols-fallback";
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
-        fonts_def.font_data.insert(symbols.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        mono.push(symbols.into());
-        fonts_def.families.entry(egui::FontFamily::Proportional).or_default().push(symbols.into());
-    }
-    fonts_def.families.entry(egui::FontFamily::Monospace).or_default().splice(0..0, mono);
-    fonts_def.families.entry(egui::FontFamily::Proportional).or_default().push(bundled.into());
-    ctx.set_fonts(fonts_def);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
