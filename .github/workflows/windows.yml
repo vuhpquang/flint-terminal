@@ -61,6 +61,47 @@ jobs:
             dist/${{ env.NAME }}.zip.sha256
           if-no-files-found: error
 
+  # The package on a Windows that never had Flint: unpack, start, type a command, quit.
+  # scripts/release-windows.sh attaches the files only when the whole run passed.
+  try:
+    needs: build
+    runs-on: windows-latest
+    env:
+      MESA: 26.3.3
+      MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: flint-windows
+          path: dist
+
+      - name: Software OpenGL, for the test only (a runner has no graphics card)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$env:MESA/mesa3d-$env:MESA-release-msvc.7z" -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw 'another file than the one expected' }
+          7z e mesa.7z -omesa x64/opengl32.dll x64/libgallium_wgl.dll | Out-Null
+          if ((Get-ChildItem mesa).Count -ne 2) { throw 'the files are not where they were' }
+
+      - name: Unpack, start, use, quit
+        shell: pwsh
+        run: |
+          $zip = (Get-ChildItem dist/flint-*-windows-x86_64.zip).FullName
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ((Get-Content -Raw "$zip.sha256") -notlike "$hash *") { throw 'the checksum does not match' }
+          ./scripts/try-windows.ps1 -Zip $zip -OpenGL mesa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: picture-windows
+          path: shots
+
   # The installer script, as a user runs it, against the newest public release: install, check, remove.
   installer:
     if: ${{ inputs.installer_check }}

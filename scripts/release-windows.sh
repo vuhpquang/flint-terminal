@@ -3,7 +3,7 @@
 #
 #   scripts/release-windows.sh v0.2.0
 #
-# Runs .github/workflows/windows.yml on the tag, downloads the zip, checks its checksum and uploads
+# Runs .github/workflows/windows.yml on the tag (test, build, started on a clean runner), downloads the zip, checks its checksum and uploads
 # it with its .sha256 file. Run it after scripts/release.sh has published the release.
 set -eu
 TAG="${1:?usage: scripts/release-windows.sh vX.Y.Z}"

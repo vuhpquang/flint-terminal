@@ -3,7 +3,7 @@
 #
 #   scripts/release-linux.sh v0.1.0
 #
-# Runs .github/workflows/linux.yml on the tag (test, build, .deb, apt install check on Ubuntu 24.04),
+# Runs .github/workflows/linux.yml on the tag (test, build, .deb; installed and started on a clean Ubuntu 22.04 and 24.04),
 # downloads the files, checks their checksums and uploads them to the GitHub release of the tag.
 # Run it after scripts/release.sh has published the release. The Mac updater reads only the zip,
 # so these extra files do not change what it sees.

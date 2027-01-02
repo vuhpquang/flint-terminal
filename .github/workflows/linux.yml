@@ -96,26 +96,37 @@ jobs:
             dist/${{ env.DEB }}.sha256
           if-no-files-found: error
 
-  # The .deb must install on the newer Ubuntu too, and its dependencies must resolve there.
-  install-deb:
+  # The package on a clean Ubuntu, the oldest and the newest LTS: install, start, type a command, quit, remove.
+  # scripts/release-linux.sh attaches the files only when the whole run passed.
+  try:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
     runs-on: ubuntu-24.04
+    container: ubuntu:${{ matrix.ubuntu }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: flint-linux
           path: dist
 
-      - name: Install the .deb with apt
+      - name: Install, start, use, quit, remove
+        shell: bash
         run: |
-          set -eu
-          cd dist
-          sha256sum -c flint_*_amd64.deb.sha256
-          sudo apt-get update
-          sudo apt-get install -y ./flint_*_amd64.deb
-          command -v flint
-          test -f /usr/share/applications/flint.desktop
-          test -f /usr/share/icons/hicolor/256x256/apps/flint.png
+          (cd dist && sha256sum -c ./*.sha256)
+          scripts/try-linux.sh dist/flint_*_amd64.deb dist/flint-*-linux-x86_64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: picture-ubuntu-${{ matrix.ubuntu }}
+          path: shots
 
   # The public installer, as a user runs it: the newest release, checksum, install, remove.
   install-script:
