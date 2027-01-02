@@ -100,6 +100,7 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - The pointer over a terminal is set in one place, in `central_ui`. What a program asked for is dropped when it ends, resets the terminal
   or gives the mouse back. Windows has no `Filter`, so no OSC 22. Claude Code sends OSC 22 only in answer to mouse moves (mode 1003).
 - Rows are kept painted (`RowPaint`): what changes their look must be in `Key` or `row_signature`, or set `paint.invalidate`.
+  They also point into egui's glyph texture, which is a new one after a change of theme or font: `TextureWatch` sees that.
 - A style's letters must fill the same cell as the regular ones; `Faces::new` checks and falls back to the regular face.
 - egui draws a rectangle under 2 px as a soft line, and a 1 px dot as nothing: thin lines go through `paint_bars`.
 - The kitty protocol is on (`kitty_keyboard`): `keys::kitty_bytes` answers only while a program has asked for it.

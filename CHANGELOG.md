@@ -8,6 +8,7 @@
 - The mouse pointer is an I-beam over text, and an arrow while a program uses the mouse. Hold Shift to select there, and the I-beam is back.
 - On macOS and Linux a program can choose the pointer, such as a hand over a button. Programs also hear about the mouse moving when they ask for it, so buttons light up under it in Claude Code.
 - With a shell set in Settings, the sidebar names the program that runs, and closing its tab asks first.
+- Switching between light and dark no longer scrambles text that is already on the screen, and the first lines after a start in the light theme are no longer garbled.
 - A window moved to a screen with another resolution draws its text again, sharp.
 
 ## 1.2.0

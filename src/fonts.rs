@@ -68,6 +68,22 @@ impl Faces {
     }
 }
 
+/// Notices that egui has started a new glyph texture: after a change of theme or font, or when the old one was full. Text
+/// kept from before points into the old one, and would show as pieces of other letters.
+#[derive(Default)]
+pub struct TextureWatch(Option<Arc<egui::Galley>>);
+
+impl TextureWatch {
+    /// To be asked once in every pass. egui keeps a text that is laid out in each pass for as long as its texture lives,
+    /// so a new one for the same text means a new texture.
+    pub fn is_new(&mut self, ctx: &egui::Context) -> bool {
+        let now = ctx.fonts_mut(|f| f.layout_no_wrap("M".into(), FontId::monospace(12.0), egui::Color32::PLACEHOLDER));
+        let same = self.0.as_ref().is_some_and(|last| Arc::ptr_eq(last, &now));
+        self.0 = Some(now);
+        !same
+    }
+}
+
 /// Installed fonts, read once from the system font folders.
 pub fn load_database() -> Database {
     let mut db = Database::new();
@@ -203,6 +219,31 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn a_new_glyph_texture_is_noticed() {
+        let ctx = egui::Context::default();
+        let mut watch = TextureWatch::default();
+        let mut pass = |change: &dyn Fn(&egui::Context)| {
+            let mut new = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                new = watch.is_new(ctx);
+                change(ctx);
+            });
+            new
+        };
+        let nothing = |_: &egui::Context| {};
+        pass(&|ctx| ctx.set_visuals(egui::Visuals::dark()));
+        pass(&nothing);
+        assert!(!pass(&nothing) && !pass(&nothing), "the texture stays");
+        // What is changed in one pass is in use from the next one, and only that one is new.
+        assert!(!pass(&|ctx| ctx.set_visuals(egui::Visuals::light())));
+        assert!(pass(&nothing), "light and dark text have their own texture");
+        assert!(!pass(&nothing));
+        assert!(!pass(&|ctx| ctx.set_fonts(definitions("", None))));
+        assert!(pass(&nothing), "other fonts");
+        assert!(!pass(&nothing));
     }
 
     #[test]

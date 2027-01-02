@@ -208,6 +208,7 @@ pub struct FlintApp {
     profile: Profile,
     mouse_pane: Option<PaneId>,
     applied_dark: Option<bool>,
+    glyph_texture: fonts::TextureWatch,
     /// Tab being renamed (double-click or the menu), its edit buffer, and whether to focus it.
     renaming: Option<usize>,
     settings_page: SettingsPage,
@@ -334,6 +335,7 @@ impl FlintApp {
             profile: Profile::from_env(process_start),
             mouse_pane: None,
             applied_dark: None,
+            glyph_texture: fonts::TextureWatch::default(),
             renaming: None,
             // Testing aid (screenshots): FLINT_SETTINGS_PAGE=terminal|appearance|updates|privacy|about opens that page.
             settings_page: match std::env::var("FLINT_SETTINGS_PAGE").as_deref() {
@@ -2132,8 +2134,6 @@ impl FlintApp {
                 self.font_db = Some(fonts::load_database());
             }
             ctx.set_fonts(fonts::definitions(&self.settings.font_family, self.font_db.as_ref()));
-            // Painted rows point into the old fonts' texture.
-            self.panes.values_mut().for_each(|p| p.paint.invalidate = true);
             changed = true;
         }
         if changed {
@@ -3026,6 +3026,9 @@ impl eframe::App for FlintApp {
         }
 
         let faces = fonts::Faces::new(ctx, self.settings.font_size);
+        if self.glyph_texture.is_new(ctx) {
+            self.panes.values_mut().for_each(|p| p.paint.invalidate = true);
+        }
 
         // Testing aid: FLINT_TEST_SCALE=1 draws as on a screen without Retina.
         if cfg!(debug_assertions) {
