@@ -6,6 +6,7 @@
 - Bold and italic text is shown in bold and italic, with your own font's faces if you chose another font in Settings. Letters that font lacks are bold and italic too.
 - Underlines (single, double, curly, dotted and dashed, in their own color), strikethrough and hidden text are drawn.
 - File names whose accents are stored apart from their letters, as macOS often does with Vietnamese names, show their accents: in the terminal, in tab titles and under them.
+- A letter or symbol your font lacks no longer pushes the rest of the line out of its columns.
 - The mouse pointer is an I-beam over text, and an arrow while a program uses the mouse. Hold Shift to select there, and the I-beam is back.
 - On macOS and Linux a program can choose the pointer, such as a hand over a button. Programs also hear about the mouse moving when they ask for it, so buttons light up under it in Claude Code.
 - With a shell set in Settings, the sidebar names the program that runs, and closing its tab asks first.

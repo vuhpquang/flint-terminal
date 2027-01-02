@@ -366,6 +366,8 @@ fn build_row(
         }
     };
 
+    // The last character that was seen to fill a cell: a line across the screen is asked about once.
+    let mut filling: Option<(char, Style)> = None;
     for col in 0..cols {
         let point = Point::new(line, Column(col));
         let c = &grid[point];
@@ -428,6 +430,7 @@ fn build_row(
             flush(&mut run, &mut out);
             run = Some(Run { from: col, cells: 0, text: String::new(), fg, style });
         }
+        let mut ends = wide;
         if let Some(run) = run.as_mut() {
             let font = look.faces.get(style);
             let mut shown = c.c;
@@ -440,8 +443,14 @@ fn build_row(
             }
             run.text.push(shown);
             run.cells += width;
+            // A letter from another font may be wider or narrower than a cell: what follows starts in its own column again.
+            if !shown.is_ascii() && filling != Some((shown, style)) {
+                let fills = painter.fonts_mut(|f| (f.glyph_width(font, shown) - cell.x).abs() < 0.01 * cell.x);
+                filling = fills.then_some((shown, style));
+                ends |= !fills;
+            }
         }
-        if wide {
+        if ends {
             flush(&mut run, &mut out);
         }
     }
@@ -679,6 +688,16 @@ mod tests {
                 assert!(apart, "{mark:?} at {ink:?} over {letter:?}, SGR {sgr}");
             }
             assert!(marks[3].1.bottom() <= marks[2].1.top(), "one mark over the other");
+        }
+    }
+
+    #[test]
+    fn a_letter_of_another_width_moves_nothing_after_it() {
+        // An I with a caron (pinyin): not in JetBrains Mono, and less than half as wide in the font it comes from.
+        let (rows, _, cell, _) = painted("I\u{30c}I\u{30c}b\n\u{1cf}\u{1cf}b\n--b");
+        let last = |row: usize| *inked(&rows[row], row, cell).last().unwrap();
+        for (c, ink) in [last(0), last(1)] {
+            assert!(c == 'b' && (ink.left() - last(2).1.left()).abs() < 0.25, "{ink:?} and not {:?}", last(2).1);
         }
     }
 
