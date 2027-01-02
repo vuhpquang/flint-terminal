@@ -273,11 +273,15 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
 }
 
-/// The shell of a pane: the pane's process, or the child it forked.
+/// The shell of a pane: the pane's process, or the child it forked when that process is `login`. `login` runs as
+/// root, so its name can't be read; a shell set in Settings runs as the user and is the pane's process itself.
 pub fn shell_of(pane_pid: u32) -> u32 {
     #[cfg(target_os = "macos")]
     {
-        native::first_child(pane_pid).unwrap_or(pane_pid)
+        match native::name(pane_pid) {
+            Some(name) if name != "login" => pane_pid,
+            _ => native::first_child(pane_pid).unwrap_or(pane_pid),
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -348,17 +352,20 @@ mod native {
 
 #[cfg(test)]
 mod cwd_tests {
-    // shell_of looks for a forked child through libproc, which only exists on macOS.
+    // A forked child is looked for through libproc, which only exists on macOS.
     #[cfg(target_os = "macos")]
     #[test]
-    fn shell_of_finds_a_forked_child() {
+    fn only_login_is_stepped_over_to_find_the_shell() {
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         let me = std::process::id();
         // Our own children are found from our pid; the child is the first pid listed.
-        let found = super::shell_of(me);
+        let found = super::native::first_child(me);
+        // This process is not `login`: what it runs is a program in the pane, not the pane's shell.
+        let shell = super::shell_of(me);
         child.kill().ok();
         child.wait().ok();
-        assert_ne!(found, me, "a child of this process should be found");
+        assert!(found.is_some_and(|pid| pid != me), "a child of this process should be found");
+        assert_eq!(shell, me);
     }
 
     // cwd_of reads /proc or libproc; Windows has no such lookup yet.
