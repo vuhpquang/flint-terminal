@@ -36,8 +36,8 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
   the app, the Linux and the Windows packages). Run it after a change in `Cargo.lock` and commit the result.
 - Release (only when the owner asks): `scripts/release.sh X.Y.Z notes.md` (`PUBLISH=0` at the office),
   then `scripts/release-linux.sh vX.Y.Z` (builds the Linux tar.gz and .deb in Actions, attaches them).
-- Windows: `.github/workflows/windows.yml` builds `flint-X.Y.Z-windows-x86_64.zip` in Actions (run by hand on
-  a tag); `scripts/install-windows.ps1` is the user installer. Windows keys: Ctrl+Shift where the Mac says ⌘.
+- Windows: `scripts/release-windows.sh vX.Y.Z` builds `flint-X.Y.Z-windows-x86_64.zip` in Actions (`windows.yml`) and attaches it;
+  `scripts/install-windows.ps1` is the user installer. Windows keys: Ctrl+Shift where the Mac says ⌘.
 
 ## Layout
 - `src/main.rs` — window setup.
@@ -107,11 +107,15 @@ grid, PTY loop), `ureq` (GitHub API, Pulse), `semver`, `serde_json`.
 - A style's letters must fill the same cell as the regular ones; `Faces::new` checks and falls back to the regular face.
 - egui draws a rectangle under 2 px as a soft line, and a 1 px dot as nothing: thin lines go through `paint_bars`.
 - The kitty protocol is on (`kitty_keyboard`): `keys::kitty_bytes` answers only while a program has asked for it.
+- Windows without OpenGL 2 (a virtual machine, some remote desktops): Flint ends at once and says nothing, the error goes to stderr.
+- `.cargo/config.toml` links the C runtime into `flint.exe`; without it a clean Windows misses VCRUNTIME140.dll.
 - Don't kill processes by pattern (`pkill -f`, `killall`): stop the PID you started.
 
 ## Releasing
 Before the tag, build the other two from `main`: `gh workflow run linux.yml -f tag=main` and the same with `windows.yml`. A tag
-that doesn't build there needs a new version.
+that doesn't build there needs a new version. Both also start the package on a clean machine, type a command into the window and quit
+(`scripts/try-linux.sh`, `scripts/try-windows.ps1`; a picture of the window is in the run's artifacts), and `release-linux.sh` /
+`release-windows.sh` attach nothing when that fails. Flint draws with OpenGL 2; a Windows runner has none, so the test brings Mesa's.
 `scripts/release.sh X.Y.Z notes.md`: bumps `Cargo.toml`, runs the tests, bundles, zips, commits
 `release: vX.Y.Z`, tags, pushes, creates the GitHub release, then deletes `dist/` and `target/` (not with
 `PUBLISH=0`). Then bump the hub pointer
